@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "IET One — Academic Portal",
+  "short_name": "IET One",
+  "description": "Academic records, attendance, marks, and approvals for IET One.",
+  "start_url": "/login",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F2F4F8",
+  "theme_color": "#F2F4F8",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icons/iet-one-180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/iet-one-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/iet-one-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
