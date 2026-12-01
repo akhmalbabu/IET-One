@@ -1,17 +1,11 @@
 version: 1.0
 jobs:
-  hello:
+  deploy-app:
     steps:
-      - echo "Hello"
-  world:
-    steps:
-      - echo "World"
-  hello-world:
-    steps:
-      - echo "Hello World!"
+      - npm install
+      - npm run build
+      - catalyst deploy
 stages:
   - name: build
     jobs:
-      - - hello
-        - world
-      - hello-world
+      - deploy-app
