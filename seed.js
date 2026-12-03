@@ -119,6 +119,9 @@ function seed(db) {
         }
       }
       exec('INSERT OR REPLACE INTO user_roles(institution_id,user_id,role_code,department_id) VALUES(1,?,?,?)', id, role, deptId);
+      if (role === 'DEPARTMENT_HEAD' && deptId) {
+        exec('UPDATE departments SET hod_user_id=? WHERE id=?', id, deptId);
+      }
     }
 
     exec(`INSERT OR REPLACE INTO staff_profiles(id,institution_id,user_id,employee_no,legal_name,designation,status) VALUES
@@ -347,7 +350,7 @@ function seed(db) {
       ])
     );
 
-    // id 40-43: Minor Basket Subjects (Basket A: S4, S5, S6 Theory + S7 Project)
+    // id 40-43: Minor Basket Subjects (Basket A)
     exec(`INSERT OR REPLACE INTO subjects(id,institution_id,owning_department_id,code,title,credits,status,category,lecture_hours,tutorial_hours,practical_hours,internal_max_marks,end_sem_max_marks,syllabus_kind,syllabus_json) VALUES
       (40,1,1,'CS24 M401','Object Oriented Programming with Java',4,'ACTIVE','PCC',3,1,0,50,100,'THEORY',?),
       (41,1,1,'CS24 M501','Database Management Systems',4,'ACTIVE','PCC',3,1,0,50,100,'THEORY',?),
@@ -408,20 +411,19 @@ function seed(db) {
         VALUES(?,1,1,?,?)`, i + 1, optLetters[i], optSubIds[i]);
     }
 
-    // 12. MINOR BASKETS (Basket A: S4, S5, S6 Theory + S7 Project)
-    exec(`INSERT OR REPLACE INTO minor_baskets(id,institution_id,scheme_id,department_id,basket_code,name)
-      VALUES(1,1,1,1,'BASKET_A','Basket A - Systems & Intelligence')`);
+    // 12. UNIFIED DYNAMIC MINOR TRACK (Default sample track in unified schema)
+    exec(`INSERT OR REPLACE INTO minor_tracks(id,offering_department_id,scheme_id,track_code,title,start_semester,end_semester,weekly_max_hours,is_active,created_by_user_id)
+      VALUES(1,1,1,'MINOR-CS-SYS','Systems & Intelligence',4,7,3,1,1)`);
 
-    const minorSlots = [
-      ['S4_THEORY', 4, 40],
-      ['S5_THEORY', 5, 41],
-      ['S6_THEORY', 6, 42],
-      ['S7_PROJECT', 7, 43]
+    const minorSeedSubjects = [
+      [1, 4, 40, 'CS24 M401', 'Object Oriented Programming with Java', 'theory', 4],
+      [2, 5, 41, 'CS24 M501', 'Database Management Systems', 'theory', 4],
+      [3, 6, 42, 'CS24 M601', 'Artificial Intelligence & Knowledge Systems', 'theory', 4],
+      [4, 7, 43, 'CS24 M701', 'Minor Project in Software Systems', 'project', 4]
     ];
-    for (let i = 0; i < minorSlots.length; i++) {
-      const [kind, sem, subId] = minorSlots[i];
-      exec(`INSERT OR REPLACE INTO minor_basket_subjects(id,institution_id,basket_id,slot_kind,semester_no,subject_id)
-        VALUES(?,1,1,?,?,?)`, i + 1, kind, sem, subId);
+    for (const [id, sem, catalogId, code, title, stype, credits] of minorSeedSubjects) {
+      exec(`INSERT OR REPLACE INTO minor_subjects(id,track_id,semester,catalog_subject_id,subject_code,title,subject_type,credits,faculty_id)
+        VALUES(?,1,?,?,?,?,?,?,NULL)`, id, sem, catalogId, code, title, stype, credits);
     }
 
     // 13. Legacy Scheme subjects & Assessment components for existing tests

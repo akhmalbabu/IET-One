@@ -1,17 +1,55 @@
 // IET One — Apple-Grade Principal Portal UI & Client Controller
 // 5 Exact Sections: Overview, Departments, HoD Recruitment & Assign, Reports, Security.
 
+import { createCohortControl } from './cohort-control-ui.js';
+
 export function createPrincipalPortal(ctx) {
   const { esc, badge, card, metric, header, empty, api, toast, pathFor, getState, reloadState, goTo, render } = ctx;
+  const ietIcon = ctx.ietIcon || window.ietIcon || ((n, cls) => '');
+  const cohortCtrl = createCohortControl(ctx);
+
+  const errorCard = ctx.errorCard || ((msg, retry) => `
+    <div class="card span-12 error-card">
+      <div class="error-card-inner">
+        <div class="error-card-icon" aria-hidden="true">${ietIcon('alert-triangle', 'iet-icon-lg')}</div>
+        <div class="error-card-body">
+          <h3 class="error-card-title">Unable to load data</h3>
+          <p class="error-card-text">${esc(msg || 'An unexpected network error occurred.')}</p>
+        </div>
+        ${retry ? `<button class="btn small error-retry-btn" type="button" onclick="${esc(retry)}">Retry</button>` : ''}
+      </div>
+    </div>
+  `);
+  const loadingCard = ctx.loadingCard || ((msg = 'Loading…') => `
+    <div class="card span-12 loading-card">
+      <div class="loader-spinner" aria-hidden="true"></div>
+      <p class="loading-label">${esc(msg)}</p>
+    </div>
+  `);
+
+  function formatTimeRemaining(isoStr) {
+    if (!isoStr) return '';
+    const diff = new Date(isoStr).getTime() - Date.now();
+    if (diff <= 0) return 'Expired';
+    const hrs = Math.floor(diff / 3600000);
+    const mins = Math.floor((diff % 3600000) / 60000);
+    if (hrs > 0) return `in ${hrs}h ${mins}m`;
+    return `in ${mins}m`;
+  }
 
   const principalState = {
     // Overview data
     overviewData: null,
     overviewLoading: false,
+    overviewError: null,
+    unlockRequestsData: null,
+    unlockRequestsLoading: false,
+    rejectUnlockModalData: null, // { id }
 
     // Departments Directory & Drawer
     departmentsData: null,
     departmentsLoading: false,
+    departmentsError: null,
     deptSearch: '',
     deptFilter: 'ALL', // 'ALL' | 'BRANCHES' | 'GENERAL' | 'ASSIGNED' | 'VACANT'
     activeDrawerDeptId: null,
@@ -21,6 +59,7 @@ export function createPrincipalPortal(ctx) {
     // HoD Recruitment & Assign
     hodsData: null,
     hodsLoading: false,
+    hodsError: null,
     recruitModalOpen: false,
     recruitMode: 'RECRUIT', // 'RECRUIT' | 'ASSIGN'
     recruitDeptId: null,
@@ -31,6 +70,8 @@ export function createPrincipalPortal(ctx) {
     historyData: [],
     historyLoading: false,
     oneTimeModalData: null,
+    editHodModalData: null,
+    setPasswordModalData: null,
 
     // Reports
     activeReport: 'department-summary', // 'department-summary' | 'attendance-health' | 'package-pipeline' | 'progression'
@@ -38,13 +79,34 @@ export function createPrincipalPortal(ctx) {
     reportFilterSemesterNo: '',
     reportsData: null,
     reportsLoading: false,
+    reportsError: null,
 
     // Security
     securityData: null,
-    securityLoading: false
+    securityLoading: false,
+    securityError: null
   };
 
-  function S() { return getState(); }
+  // Global window retry helper for Principal portal
+  window.__retryPrincipal = function (tab) {
+    if (tab === 'overview') {
+      principalState.overviewError = null;
+      fetchOverview();
+    } else if (tab === 'departments') {
+      principalState.departmentsError = null;
+      fetchDepartments();
+    } else if (tab === 'hods') {
+      principalState.hodsError = null;
+      fetchHods();
+    } else if (tab === 'reports') {
+      principalState.reportsError = null;
+      fetchReports();
+    } else if (tab === 'security') {
+      principalState.securityError = null;
+      fetchSecurity();
+    }
+    render();
+  };
 
   // -------------------------------------------------------------
   // DATA FETCHING HELPERS
@@ -52,28 +114,48 @@ export function createPrincipalPortal(ctx) {
   async function fetchOverview() {
     if (principalState.overviewLoading) return;
     principalState.overviewLoading = true;
+    principalState.overviewError = null;
     try {
-      const data = await api('/api/principal/overview');
+      const [data, unl] = await Promise.all([
+        api('/api/principal/overview'),
+        api('/api/principal/attendance-unlock-requests').catch(() => ({ requests: [] }))
+      ]);
       principalState.overviewData = data;
-      render();
+      principalState.unlockRequestsData = unl?.requests || [];
+      principalState.overviewError = null;
     } catch (e) {
       console.error('Fetch overview failed:', e);
+      principalState.overviewError = e.message || 'Failed to load institution overview.';
     } finally {
       principalState.overviewLoading = false;
+      render();
+    }
+  }
+
+  async function fetchPrincipalUnlockRequests() {
+    try {
+      const unl = await api('/api/principal/attendance-unlock-requests');
+      principalState.unlockRequestsData = unl?.requests || [];
+      render();
+    } catch (e) {
+      console.error('Fetch Principal unlock requests failed:', e);
     }
   }
 
   async function fetchDepartments() {
     if (principalState.departmentsLoading) return;
     principalState.departmentsLoading = true;
+    principalState.departmentsError = null;
     try {
       const data = await api('/api/principal/departments');
       principalState.departmentsData = data.departments || [];
-      render();
+      principalState.departmentsError = null;
     } catch (e) {
       console.error('Fetch departments failed:', e);
+      principalState.departmentsError = e.message || 'Failed to load departments directory.';
     } finally {
       principalState.departmentsLoading = false;
+      render();
     }
   }
 
@@ -85,12 +167,12 @@ export function createPrincipalPortal(ctx) {
     try {
       const data = await api(`/api/principal/departments/${deptId}/drawer`);
       principalState.drawerData = data;
-      render();
     } catch (e) {
       toast(e.message || 'Failed to load department drawer.', true);
       closeDrawer();
     } finally {
       principalState.drawerLoading = false;
+      render();
     }
   }
 
@@ -103,14 +185,17 @@ export function createPrincipalPortal(ctx) {
   async function fetchHods() {
     if (principalState.hodsLoading) return;
     principalState.hodsLoading = true;
+    principalState.hodsError = null;
     try {
       const data = await api('/api/principal/hods');
       principalState.hodsData = data;
-      render();
+      principalState.hodsError = null;
     } catch (e) {
       console.error('Fetch HODs failed:', e);
+      principalState.hodsError = e.message || 'Failed to load department heads.';
     } finally {
       principalState.hodsLoading = false;
+      render();
     }
   }
 
@@ -123,11 +208,11 @@ export function createPrincipalPortal(ctx) {
     try {
       const data = await api(`/api/principal/departments/${deptId}/eligible-faculty`);
       principalState.eligibleFaculty = data.faculty || [];
-      render();
     } catch (e) {
       console.error('Load eligible faculty failed:', e);
     } finally {
       principalState.eligibleFacultyLoading = false;
+      render();
     }
   }
 
@@ -160,7 +245,6 @@ export function createPrincipalPortal(ctx) {
       const query = deptId ? `?departmentId=${deptId}` : '';
       const data = await api(`/api/principal/hods/history${query}`);
       principalState.historyData = data.history || [];
-      render();
     } catch (e) {
       toast(e.message || 'Failed to load HOD history.', true);
     } finally {
@@ -179,6 +263,7 @@ export function createPrincipalPortal(ctx) {
   async function fetchReports() {
     if (principalState.reportsLoading) return;
     principalState.reportsLoading = true;
+    principalState.reportsError = null;
     try {
       const params = new URLSearchParams({
         report: principalState.activeReport
@@ -188,25 +273,30 @@ export function createPrincipalPortal(ctx) {
 
       const data = await api(`/api/principal/reports?${params.toString()}`);
       principalState.reportsData = data;
-      render();
+      principalState.reportsError = null;
     } catch (e) {
       console.error('Fetch reports failed:', e);
+      principalState.reportsError = e.message || 'Failed to load reports.';
     } finally {
       principalState.reportsLoading = false;
+      render();
     }
   }
 
   async function fetchSecurity() {
     if (principalState.securityLoading) return;
     principalState.securityLoading = true;
+    principalState.securityError = null;
     try {
       const data = await api('/api/principal/security');
       principalState.securityData = data;
-      render();
+      principalState.securityError = null;
     } catch (e) {
       console.error('Fetch security failed:', e);
+      principalState.securityError = e.message || 'Failed to load security profile.';
     } finally {
       principalState.securityLoading = false;
+      render();
     }
   }
 
@@ -214,8 +304,18 @@ export function createPrincipalPortal(ctx) {
   // 1. OVERVIEW
   // -------------------------------------------------------------
   function renderOverview() {
-    if (!principalState.overviewData && !principalState.overviewLoading) {
+    if (!principalState.overviewData && !principalState.overviewLoading && !principalState.overviewError) {
       fetchOverview();
+    }
+
+    if (principalState.overviewError) {
+      return header('Institution Overview', 'Institution-wide operational status') +
+        `<div class="grid">${errorCard(principalState.overviewError, "window.__retryPrincipal('overview')")}</div>`;
+    }
+
+    if (!principalState.overviewData || principalState.overviewLoading) {
+      return header('Institution Overview', 'Loading institution performance indicators…') +
+        `<div class="grid">${loadingCard('Loading institution overview…')}</div>`;
     }
 
     const data = principalState.overviewData || {};
@@ -266,7 +366,7 @@ export function createPrincipalPortal(ctx) {
     const vacancyBanner = vacantDepts.length ? `
       <div class="alert-banner warn span-12" style="grid-column: span 12">
         <div class="alert-banner-content">
-          <span class="alert-banner-icon" aria-hidden="true">⚠️</span>
+          <span class="alert-banner-icon" aria-hidden="true">${ietIcon('alert-triangle')}</span>
           <div>
             <strong>HOD Leadership Vacancy Detected</strong>
             <p style="margin:2px 0 0;font-size:13px;color:var(--ink)">
@@ -280,7 +380,7 @@ export function createPrincipalPortal(ctx) {
     ` : `
       <div class="alert-banner span-12" style="grid-column:span 12;border-color:rgba(52,199,89,.3);background:rgba(52,199,89,.08)">
         <div class="alert-banner-content">
-          <span class="alert-banner-icon" aria-hidden="true" style="color:var(--teal)">✓</span>
+          <span class="alert-banner-icon" aria-hidden="true" style="color:var(--teal)">${ietIcon('check-circle')}</span>
           <div>
             <strong style="color:var(--ink)">Full HOD Leadership Coverage</strong>
             <p style="margin:2px 0 0;font-size:13px;color:var(--muted)">
@@ -290,6 +390,95 @@ export function createPrincipalPortal(ctx) {
         </div>
       </div>
     `;
+
+    // Escalated HoD Attendance Unlock Requests
+    const unlockRequests = principalState.unlockRequestsData || [];
+    const pendingUnlocks = unlockRequests.filter(r => r.status === 'pending');
+
+    const hodUnlockSection = unlockRequests.length ? `
+      <section class="card span-12 highlight-glass-card" style="padding:18px 20px" id="principalUnlockSection">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;flex-wrap:wrap">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <h2 style="margin:0;font-size:15px;font-weight:750">HoD Attendance Unlock Requests (Escalated Governance)</h2>
+              ${pendingUnlocks.length > 0 ? `<span class="badge warn" style="font-weight:700">${pendingUnlocks.length} Pending Approval</span>` : '<span class="badge ok">Reviewed</span>'}
+            </div>
+            <p class="sub" style="margin:2px 0 0;font-size:12.5px">
+              Escalated unlock requests from Department Heads who teach classes within their own academic department (enforcing zero self-approval).
+            </p>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Department Head (Teacher)</th>
+                <th>Scope &amp; Type</th>
+                <th>Session / Date</th>
+                <th>Reason</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${unlockRequests.map(r => {
+      const scopeLabel = r.scope === 'minor' ? 'Minor Extra-Hours' : 'Regular 6-Period';
+      const typeLabel = r.request_type === 'backdated_entry' ? 'Backdated Entry' : 'Session Edit';
+      const targetDetail = r.request_type === 'backdated_entry'
+        ? `${esc(r.target_date)} (${r.target_hours_count || (r.target_start_hour ? `Period ${r.target_start_hour}–${r.target_end_hour}` : '1h')})`
+        : `${esc(r.target_date || r.session_date || 'Past Session')} (${r.start_period ? `Period ${r.start_period}–${r.end_period}` : `${r.hours_count || 1}h`})`;
+
+      return `
+                  <tr>
+                    <td><strong style="font-variant-numeric:tabular-nums">#${r.id}</strong></td>
+                    <td>
+                      <strong>${esc(r.requested_by_name || 'Department Head')}</strong>
+                      <div style="font-size:11px;color:var(--muted)">${esc(r.requested_by_emp_no || '')}</div>
+                    </td>
+                    <td>
+                      <span class="badge" style="font-size:11px">${scopeLabel}</span>
+                      <div style="font-size:11.5px;font-weight:600;margin-top:2px">${typeLabel}</div>
+                    </td>
+                    <td>
+                      <strong style="font-variant-numeric:tabular-nums">${targetDetail}</strong>
+                      <div style="font-size:11.5px;color:var(--muted)">${esc(r.subject_code || '')} · ${esc(r.subject_title || r.class_name || '')}</div>
+                    </td>
+                    <td style="max-width:240px">
+                      <p style="margin:0;font-size:12.5px;font-style:italic">"${esc(r.reason)}"</p>
+                      ${r.review_note ? `<div style="margin-top:4px;font-size:11px;color:var(--muted)"><strong>Review Note:</strong> ${esc(r.review_note)}</div>` : ''}
+                    </td>
+                    <td>
+                      ${r.status === 'pending' ? `
+                        <span class="pill-unlock-pending">${ietIcon('clock')} Pending Review</span>
+                      ` : r.status === 'approved' ? `
+                        <span class="pill-unlocked">${ietIcon('lock-open')} Approved (${formatTimeRemaining(r.expires_at)})</span>
+                      ` : r.status === 'consumed' ? `
+                        <span class="badge ok">${ietIcon('check')} Consumed (Edited)</span>
+                      ` : r.status === 'expired' ? `
+                        <span class="badge" style="background:rgba(100,116,139,0.12);color:#475569">Expired</span>
+                      ` : r.status === 'rejected' ? `
+                        <span class="badge bad">${ietIcon('x')} Rejected</span>
+                      ` : `
+                        <span class="badge">${esc(r.status)}</span>
+                      `}
+                    </td>
+                    <td style="white-space:nowrap">
+                      ${r.status === 'pending' ? `
+                        <button class="btn small" data-approve-principal-unlock="${r.id}">${ietIcon('check')} Approve (24h)</button>
+                        <button class="btn secondary small" data-open-reject-principal-unlock="${r.id}">${ietIcon('x')} Reject</button>
+                      ` : `
+                        <span style="font-size:12px;color:var(--muted)">—</span>
+                      `}
+                    </td>
+                  </tr>
+                `;
+    }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    ` : '';
 
     // Quick-Action Glass Buttons
     const quickActions = `
@@ -312,7 +501,7 @@ export function createPrincipalPortal(ctx) {
     const readinessRows = readiness.map(d => {
       const isGen = d.is_general === 1 || d.department_type === 'GENERAL';
       const typeBadge = isGen ? '<span class="badge" style="background:rgba(88,86,214,.12);color:#5856D6">General Dept</span>' : '<span class="badge">Branch</span>';
-      const hodDisplay = d.hod_name 
+      const hodDisplay = d.hod_name
         ? `<strong>${esc(d.hod_name)}</strong><small>${esc(d.hod_employee_no || '')}</small>`
         : `<span class="badge warn">VACANT</span>`;
       const readinessBadge = d.readinessStatus === 'READY'
@@ -371,10 +560,10 @@ export function createPrincipalPortal(ctx) {
     const auditRows = latestAudit.map(a => `
       <div class="row" style="padding:10px 0;border-bottom:1px solid var(--line-muted)">
         <div class="row-main">
-          <strong>${esc(a.action.replaceAll('_',' '))}</strong>
+          <strong>${esc(a.action.replaceAll('_', ' '))}</strong>
           <small>${esc(a.reason || `${a.entity_type} #${a.entity_id}`)} · ${esc(a.actor_name || 'System')}</small>
         </div>
-        <small style="color:var(--muted);white-space:nowrap;font-size:11px">${esc(a.created_at.slice(0,16))}</small>
+        <small style="color:var(--muted);white-space:nowrap;font-size:11px">${esc(a.created_at.slice(0, 16))}</small>
       </div>
     `).join('');
 
@@ -393,16 +582,55 @@ export function createPrincipalPortal(ctx) {
     `;
 
     return header('Institution Overview', 'Executive academic oversight and institutional operations across Calicut University.') +
-      `<div class="grid">${vacancyBanner}${kpiCards}${quickActions}${readinessCard}${auditCard}</div>` +
-      renderDrawer();
+      `<div class="grid">${vacancyBanner}${hodUnlockSection}${kpiCards}${quickActions}${readinessCard}${auditCard}</div>` +
+      renderDrawer() +
+      renderPrincipalRejectUnlockModal();
+  }
+
+  function renderPrincipalRejectUnlockModal() {
+    if (!principalState.rejectUnlockModalData) return '';
+    return `
+      <dialog class="modal-sheet" id="rejectPrincipalUnlockDialog" open aria-labelledby="rejectPrincUnlockTitle">
+        <div class="modal-sheet-inner">
+          <div class="sheet-header">
+            <div>
+              <h2 id="rejectPrincUnlockTitle">Reject HoD Attendance Unlock Request</h2>
+              <p class="sub">Provide a mandatory reason for declining request #${principalState.rejectUnlockModalData.id}.</p>
+            </div>
+            <button class="icon-button drawer-close" id="closePrincRejectUnlockBtn" type="button" aria-label="Close">×</button>
+          </div>
+          <form id="rejectPrincipalUnlockForm" class="form" style="display:flex;flex-direction:column;gap:16px;margin-top:16px">
+            <input type="hidden" name="requestId" value="${principalState.rejectUnlockModalData.id}" />
+            <div class="field">
+              <label for="rejectPrincUnlockNote">Rejection Reason <span class="req">*</span></label>
+              <textarea id="rejectPrincUnlockNote" name="reviewNote" rows="3" required minlength="5" placeholder="Specify reason for rejecting HoD unlock request (minimum 5 characters)..." style="width:100%;border-radius:12px;padding:10px"></textarea>
+            </div>
+            <div class="actions" style="margin-top:8px;justify-content:flex-end;gap:10px">
+              <button class="btn secondary" type="button" id="cancelPrincRejectUnlockBtn">Cancel</button>
+              <button class="btn danger" type="submit" id="confirmPrincRejectUnlockBtn">${ietIcon('x')} Confirm Rejection</button>
+            </div>
+          </form>
+        </div>
+      </dialog>
+    `;
   }
 
   // -------------------------------------------------------------
   // 2. DEPARTMENTS DIRECTORY & READ-ONLY MONITORING DRAWER
   // -------------------------------------------------------------
   function renderDepartments() {
-    if (!principalState.departmentsData && !principalState.departmentsLoading) {
+    if (!principalState.departmentsData && !principalState.departmentsLoading && !principalState.departmentsError) {
       fetchDepartments();
+    }
+
+    if (principalState.departmentsError) {
+      return header('Departments Directory', 'Academic units and departmental status') +
+        `<div class="grid">${errorCard(principalState.departmentsError, "window.__retryPrincipal('departments')")}</div>`;
+    }
+
+    if (!principalState.departmentsData || principalState.departmentsLoading) {
+      return header('Departments Directory', 'Loading departments directory…') +
+        `<div class="grid">${loadingCard('Loading departments directory…')}</div>`;
     }
 
     const depts = principalState.departmentsData || [];
@@ -444,7 +672,7 @@ export function createPrincipalPortal(ctx) {
 
     const rows = filtered.map(d => {
       const isGen = d.is_general === 1 || d.department_type === 'GENERAL';
-      const typeBadge = isGen 
+      const typeBadge = isGen
         ? '<span class="badge" style="background:rgba(88,86,214,.12);color:#5856D6">General / Supporting</span>'
         : '<span class="badge">Academic Branch</span>';
       const hodPill = d.hod_name
@@ -519,7 +747,7 @@ export function createPrincipalPortal(ctx) {
           <div>
             <div style="font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-bottom:4px">Active Department Head</div>
             <h3 style="margin:0 0 2px;font-size:17px;font-weight:700">${esc(hod.name)}</h3>
-            <p style="margin:0 0 6px;color:var(--muted);font-size:13px">${esc(hod.employee_no)} · ${esc(hod.email || hod.username)}</p>
+            <p style="margin:0 0 6px;color:var(--muted);font-size:13px">${esc(hod.employee_no)} · ${esc(hod.email || '—')}</p>
             <small class="helper">Appointed on ${esc(hod.appointed_at || '—')}${hod.notes ? ` · "${esc(hod.notes)}"` : ''}</small>
           </div>
           <button class="btn secondary small" type="button" data-manage-dept-hod="${dept.id}">Manage HoD</button>
@@ -631,8 +859,18 @@ export function createPrincipalPortal(ctx) {
   // 3. HOD RECRUITMENT & ASSIGN (Including General Department HoD)
   // -------------------------------------------------------------
   function renderHodRecruiter() {
-    if (!principalState.hodsData && !principalState.hodsLoading) {
+    if (!principalState.hodsData && !principalState.hodsLoading && !principalState.hodsError) {
       fetchHods();
+    }
+
+    if (principalState.hodsError) {
+      return header('HoD Recruitment & Assignment', 'Manage department heads and academic leaders') +
+        `<div class="grid">${errorCard(principalState.hodsError, "window.__retryPrincipal('hods')")}</div>`;
+    }
+
+    if (!principalState.hodsData || principalState.hodsLoading) {
+      return header('HoD Recruitment & Assignment', 'Loading department heads directory…') +
+        `<div class="grid">${loadingCard('Loading department heads…')}</div>`;
     }
 
     const data = principalState.hodsData || {};
@@ -678,17 +916,21 @@ export function createPrincipalPortal(ctx) {
             </div>
             <h3 style="margin:0 0 4px;font-size:18px;font-weight:700">${esc(generalDept.name)}</h3>
             <p style="margin:0 0 6px;color:var(--ink);font-size:13px">
-              ${generalDept.hod_name 
-                ? `Current Head: <strong>${esc(generalDept.hod_name)}</strong> (${esc(generalDept.hod_employee_no)}) · ${esc(generalDept.email || generalDept.username)} · Appointed ${esc(generalDept.appointed_at || '—')}`
-                : `<span style="color:var(--orange)">No Head of Department is appointed for General subjects.</span>`}
+              ${generalDept.hod_name
+        ? `Current Head: <strong>${esc(generalDept.hod_name)}</strong> (${esc(generalDept.hod_employee_no)}) · ${esc(generalDept.email || '—')} · Appointed ${esc(generalDept.appointed_at || '—')}`
+        : `<span style="color:var(--orange)">No Head of Department is appointed for General subjects.</span>`}
             </p>
             <small class="helper">Oversees first-year foundation curriculum (Mathematics, Physics, Chemistry, Engineering Graphics) across all branches.</small>
           </div>
-          <div class="actions" style="margin:0">
+          <div class="action-group" style="margin:0">
             <button class="btn small" type="button" data-recruit-hod="${generalDept.id}">
               ${generalDept.appointment_id ? 'Replace General HoD' : 'Appoint General HoD'}
             </button>
-            ${generalDept.appointment_id ? `<button class="btn secondary small" type="button" data-reset-hod-pwd="${generalDept.id}">Reset Password</button>` : ''}
+            ${generalDept.appointment_id ? `
+              <button class="btn secondary small" type="button" data-edit-hod="${generalDept.id}">Edit</button>
+              <button class="btn secondary small" type="button" data-reset-hod-pwd="${generalDept.id}">Set Password</button>
+              <button class="btn danger small" type="button" data-revoke-hod="${generalDept.id}">Revoke HoD</button>
+            ` : ''}
             <button class="btn secondary small" type="button" data-hod-history="${generalDept.id}">History</button>
           </div>
         </div>
@@ -701,9 +943,12 @@ export function createPrincipalPortal(ctx) {
       const typeBadge = isGen
         ? '<span class="badge" style="background:rgba(88,86,214,.12);color:#5856D6">General Dept</span>'
         : '<span class="badge">Academic Branch</span>';
-      
+
       const hodCell = d.hod_name
-        ? `<div class="row-main"><strong>${esc(d.hod_name)}</strong><small>${esc(d.hod_employee_no || '')}</small></div>`
+        ? `<div class="row-main">
+            <strong>${esc(d.hod_name)}</strong><small>${esc(d.hod_employee_no || '')}</small>
+            ${d.is_in_charge ? `<div style="margin-top:3px"><span class="badge" style="background:rgba(124,58,237,0.12);color:#7c3aed;font-weight:600;font-size:11px">HoD-in-Charge (Home: ${esc(d.home_department_code)})</span></div>` : ''}
+          </div>`
         : `<span class="badge warn">VACANT</span>`;
 
       const credentialsCell = d.username
@@ -717,18 +962,29 @@ export function createPrincipalPortal(ctx) {
       return `
         <tr>
           <td><strong>${esc(d.code)}</strong></td>
-          <td>${esc(d.name)}</td>
+          <td>
+            <strong>${esc(d.name)}</strong>
+            ${d.supporting_departments && d.supporting_departments.length ? `
+              <div style="margin-top:2px">
+                <span class="badge" style="background:rgba(37,99,235,0.08);color:var(--blue);font-size:11px">Supporting: ${d.supporting_departments.map(sd => esc(sd.code)).join(', ')}</span>
+              </div>
+            ` : ''}
+          </td>
           <td>${typeBadge}</td>
           <td>${hodCell}</td>
           <td>${credentialsCell}</td>
           <td style="font-variant-numeric:tabular-nums">${esc(d.appointed_at || '—')}</td>
           <td>${pwdStatusCell}</td>
           <td>
-            <div class="actions" style="margin:0">
+            <div class="action-group" style="margin:0">
               <button class="btn secondary small" type="button" data-recruit-hod="${d.id}">
-                ${d.appointment_id ? 'Replace HoD' : 'Recruit & Assign'}
+                ${d.appointment_id ? 'Replace' : 'Assign'}
               </button>
-              ${d.appointment_id ? `<button class="btn secondary small" type="button" data-reset-hod-pwd="${d.id}">Reset Pwd</button>` : ''}
+              ${d.appointment_id ? `
+                <button class="btn secondary small" type="button" data-edit-hod="${d.id}">Edit</button>
+                <button class="btn secondary small" type="button" data-reset-hod-pwd="${d.id}">Set Password</button>
+                <button class="btn danger small" type="button" data-revoke-hod="${d.id}">Revoke</button>
+              ` : ''}
               <button class="btn secondary small" type="button" data-hod-history="${d.id}">History</button>
             </div>
           </td>
@@ -774,7 +1030,9 @@ export function createPrincipalPortal(ctx) {
       `<div class="grid">${statusStrip}${genDeptCard}${tableCard}</div>` +
       renderRecruitModal() +
       renderHistoryModal() +
-      renderOneTimeModal();
+      renderOneTimeModal() +
+      renderEditHodModal() +
+      renderSetPasswordModal();
   }
 
   // 2-Mode Sheet Modal: Recruit / Assign HoD
@@ -790,7 +1048,7 @@ export function createPrincipalPortal(ctx) {
     const modeControl = `
       <nav class="segmented-control" aria-label="HoD appointment mode" style="margin-bottom:20px">
         <button type="button" class="${mode === 'RECRUIT' ? 'active' : ''}" data-hod-mode="RECRUIT">1. Recruit New HoD Account</button>
-        <button type="button" class="${mode === 'ASSIGN' ? 'active' : ''}" data-hod-mode="ASSIGN">2. Assign Existing Faculty</button>
+        <button type="button" class="${mode === 'ASSIGN' ? 'active' : ''}" data-hod-mode="ASSIGN">2. Appoint Existing Faculty (HoD-in-Charge)</button>
       </nav>
     `;
 
@@ -820,15 +1078,11 @@ export function createPrincipalPortal(ctx) {
               <input name="username" id="recruitUsername" required minlength="3" placeholder="e.g. hod_gen2">
             </div>
             <div class="field">
-              <label for="recruitEmail">Institutional Email</label>
-              <input name="email" type="email" id="recruitEmail" required placeholder="e.g. hod_gen@ietcalicut.edu">
+              <label for="recruitEmail">Email (Optional)</label>
+              <input name="email" type="email" id="recruitEmail" placeholder="iethod@uoc.ac.in">
             </div>
           </div>
-          <div class="field">
-            <label for="recruitInitialPwd">Initial One-Time Password (Optional)</label>
-            <input name="initialPassword" id="recruitInitialPwd" placeholder="Leave blank to auto-generate strong password">
-            <small class="helper">Account will be flagged with must_change_password = 1 on first sign-in.</small>
-          </div>
+          <p class="helper" style="margin-top:10px">Default password is automatically set to: <code>password</code></p>
           <div class="field">
             <label for="recruitNotes">Appointment Notes / Justification</label>
             <textarea name="notes" id="recruitNotes" placeholder="Syndicate recommendation, university transfer, etc."></textarea>
@@ -840,16 +1094,21 @@ export function createPrincipalPortal(ctx) {
         </form>
       `;
     } else {
-      // MODE 2: ASSIGN EXISTING FACULTY
+      // MODE 2: ASSIGN EXISTING FACULTY (HoD-in-Charge)
       const facultyOptions = faculty.length ? faculty.map(f => {
+        const homeLabel = f.home_department_code ? ` [Home: ${esc(f.home_department_code)}]` : '';
         if (f.isClassTutor) {
-          return `<option value="${f.id}" disabled style="color:var(--orange)">[ Currently Class Tutor (Ineligible) ] — ${esc(f.legal_name)} (${esc(f.employee_no)})</option>`;
+          return `<option value="${f.id}" disabled style="color:var(--orange)">[ Class Tutor (Ineligible) ] — ${esc(f.legal_name)} (${esc(f.employee_no)})${homeLabel}</option>`;
+        }
+        if (f.isActiveHodElsewhere) {
+          return `<option value="${f.id}" disabled style="color:var(--orange)">[ Active HoD of ${esc(f.active_hod_dept_code)} (Ineligible) ] — ${esc(f.legal_name)} (${esc(f.employee_no)})${homeLabel}</option>`;
         }
         if (f.isCurrentHod) {
-          return `<option value="${f.id}" disabled style="color:var(--muted)">[ Currently Active HOD ] — ${esc(f.legal_name)} (${esc(f.employee_no)})</option>`;
+          return `<option value="${f.id}" disabled style="color:var(--muted)">[ Currently Active HOD ] — ${esc(f.legal_name)} (${esc(f.employee_no)})${homeLabel}</option>`;
         }
-        return `<option value="${f.id}">${esc(f.legal_name)} (${esc(f.employee_no)})</option>`;
-      }).join('') : '<option value="" disabled>No eligible faculty members found in this department.</option>';
+        const inChargeTag = f.isInChargeCandidate ? ' (HoD-in-Charge)' : '';
+        return `<option value="${f.id}">${esc(f.legal_name)} (${esc(f.employee_no)})${homeLabel}${inChargeTag}</option>`;
+      }).join('') : '<option value="" disabled>No eligible faculty members found in this department or supporting departments.</option>';
 
       formContent = `
         <form class="form" id="assignHodForm">
@@ -860,21 +1119,21 @@ export function createPrincipalPortal(ctx) {
             </select>
           </div>
           <div class="field">
-            <label for="assignFacultySelect">Select Eligible Faculty Member</label>
+            <label for="assignFacultySelect">Select Eligible Faculty Member (Home or Supporting Department)</label>
             <select name="staffId" id="assignFacultySelect" required ${principalState.eligibleFacultyLoading ? 'disabled' : ''}>
               ${principalState.eligibleFacultyLoading ? '<option>Loading faculty roster…</option>' : facultyOptions}
             </select>
             <small class="helper" style="color:var(--ink);display:block;margin-top:6px">
-              <strong>Mandatory Rule (Strict HOD ≠ Class Tutor):</strong> Faculty members currently serving as an active Class Tutor cannot be appointed as HOD until relieved from tutor duties.
+              <strong>Mandatory Rules:</strong> (1) Faculty currently serving as an active Class Tutor cannot be appointed as HOD until relieved from tutor duties. (2) A faculty member can hold at most one active HoD charge across the college.
             </small>
           </div>
           <div class="field">
             <label for="assignNotes">Appointment Notes / Order Ref</label>
-            <textarea name="notes" id="assignNotes" placeholder="Order No., seniority rotation, etc."></textarea>
+            <textarea name="notes" id="assignNotes" placeholder="Order No., seniority rotation, interdisciplinary charge, etc."></textarea>
           </div>
           <div class="actions" style="margin-top:20px;justify-content:flex-end">
             <button class="btn secondary" type="button" id="cancelAssignBtn">Cancel</button>
-            <button class="btn" type="submit" ${!faculty.some(f => !f.isClassTutor && !f.isCurrentHod) ? 'disabled' : ''}>Promote & Appoint as HoD</button>
+            <button class="btn" type="submit" ${!faculty.some(f => f.canAppoint !== false && !f.isClassTutor && !f.isCurrentHod && !f.isActiveHodElsewhere) ? 'disabled' : ''}>Appoint as HoD-in-Charge</button>
           </div>
         </form>
       `;
@@ -980,14 +1239,15 @@ export function createPrincipalPortal(ctx) {
               <div style="font-size:18px;font-weight:700;font-variant-numeric:tabular-nums">${esc(creds.username)}</div>
             </div>
             <div>
-              <span class="helper" style="text-transform:uppercase;font-size:11px;letter-spacing:.04em">Temporary Password</span>
+              <span class="helper" style="text-transform:uppercase;font-size:11px;letter-spacing:.04em">Default Password</span>
               <div style="font-size:20px;font-weight:700;font-family:monospace;color:var(--ink);background:rgba(255,255,255,.8);padding:8px 12px;border-radius:8px;border:1px solid rgba(0,0,0,.08);margin-top:4px">
+              <div style="font-size:20px;font-weight:700;font-family:monospace;color:var(--ink);background:var(--surface-subtle);padding:8px 12px;border-radius:8px;border:1px solid var(--border-subtle);margin-top:4px">
                 ${esc(creds.temporaryPassword || creds.initialPassword)}
               </div>
             </div>
           </section>
           <p class="helper" style="margin-top:14px;color:var(--orange)">
-            ⚠️ This temporary password will only be displayed once. The account will require a password change on first sign-in.
+            ${ietIcon('alert-triangle')} This default password is set for initial sign-in. The account will require a password change on first sign-in.
           </p>
           <div class="actions" style="margin-top:20px;justify-content:flex-end">
             <button class="btn" type="button" id="dismissOneTimeModalBtn">I Have Saved These Credentials</button>
@@ -997,12 +1257,128 @@ export function createPrincipalPortal(ctx) {
     `;
   }
 
+  // Edit HOD Profile Modal
+  function renderEditHodModal() {
+    const data = principalState.editHodModalData;
+    if (!data) return '';
+
+    return `
+      <dialog class="modal-sheet" id="editHodModal" open aria-labelledby="editHodModalTitle">
+        <div class="modal-sheet-inner">
+          <div class="sheet-header">
+            <div>
+              <h2 id="editHodModalTitle">Edit Head of Department</h2>
+              <p>Update profile details for ${esc(data.department_name || '')}</p>
+            </div>
+            <button class="icon-button drawer-close" type="button" id="closeEditHodModalBtn" aria-label="Close">${ietIcon('x')}</button>
+          </div>
+          <form class="form" id="editHodForm">
+            <div class="field">
+              <label for="editHodName">Full Name *</label>
+              <input id="editHodName" name="name" value="${esc(data.name || '')}" required minlength="3">
+            </div>
+            <div class="field">
+              <label for="editHodUsername">Username *</label>
+              <input id="editHodUsername" name="username" value="${esc(data.username || '')}" required minlength="3" pattern="^[a-zA-Z0-9_.-]+$">
+              <small class="helper">Used for portal sign-in (letters, numbers, dots, hyphens, underscores).</small>
+            </div>
+            <div class="field">
+              <label for="editHodEmail">Email (Optional)</label>
+              <input id="editHodEmail" name="email" type="email" value="${esc(data.email || '')}" placeholder="iethod@uoc.ac.in">
+              <small class="helper">Encrypted with AES-256-GCM at rest and indexed with blind HMAC.</small>
+            </div>
+            <div class="actions" style="margin-top:20px;justify-content:flex-end;gap:10px">
+              <button class="btn secondary" type="button" id="cancelEditHodBtn">Cancel</button>
+              <button class="btn" type="submit" id="saveEditHodBtn">Save Changes</button>
+            </div>
+          </form>
+        </div>
+      </dialog>
+    `;
+  }
+
+  // Shared Apple-Standard Set Password Modal
+  function renderSetPasswordModal() {
+    const data = principalState.setPasswordModalData;
+    if (!data) return '';
+
+    return `
+      <dialog class="modal-sheet" id="setPasswordModal" open aria-labelledby="setPasswordModalTitle">
+        <div class="modal-sheet-inner">
+          <div class="sheet-header">
+            <div>
+              <h2 id="setPasswordModalTitle">Set / Reset Password</h2>
+              <p>Set a secure custom password for this account</p>
+            </div>
+            <button class="icon-button drawer-close" type="button" id="closeSetPasswordModalBtn" aria-label="Close">${ietIcon('x')}</button>
+          </div>
+          <form class="form" id="setPasswordForm" style="display:flex;flex-direction:column;gap:16px">
+            <div class="card" style="background:rgba(255,255,255,0.7);padding:14px;margin:0">
+            <div class="card" style="background:var(--surface-subtle);padding:14px;margin:0">
+              <div style="font-size:13px;color:var(--muted);font-weight:600">Target User</div>
+              <div style="font-size:17px;font-weight:750;color:var(--text);margin-top:2px">${esc(data.name || '')}</div>
+              <div style="font-size:13px;color:var(--muted)">Username: <code>${esc(data.username || '')}</code> · Role: <strong>${esc(data.role || 'Department Head')}</strong></div>
+            </div>
+
+            <div class="field">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                <label for="inputNewPassword" style="margin:0">New Password *</label>
+                <button class="btn secondary small" type="button" id="btnGenStrongPass" style="font-size:11px;padding:3px 8px">
+                  ${ietIcon('zap')} Generate Strong Password
+                </button>
+              </div>
+              <div style="position:relative">
+                <input id="inputNewPassword" name="password" type="password" required minlength="8" placeholder="Enter custom password (min 8 characters)" style="padding-right:70px">
+                <button type="button" class="btn secondary small" id="toggleShowPass" style="position:absolute;right:6px;top:50%;transform:translateY(-50%);font-size:11px;padding:3px 8px;min-height:28px">Show</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="inputConfirmPassword">Confirm Password *</label>
+              <div style="position:relative">
+                <input id="inputConfirmPassword" name="confirmPassword" type="password" required minlength="8" placeholder="Re-enter password to confirm" style="padding-right:70px">
+                <button type="button" class="btn secondary small" id="toggleShowConfirm" style="position:absolute;right:6px;top:50%;transform:translateY(-50%);font-size:11px;padding:3px 8px;min-height:28px">Show</button>
+              </div>
+              <small class="helper" id="passMatchHelper">Password must be at least 8 characters.</small>
+            </div>
+
+            <div class="field" style="display:flex;align-items:center;gap:10px;margin-top:4px">
+              <input type="checkbox" id="checkMustChangePass" name="mustChangePassword" checked style="width:18px;height:18px;margin:0">
+              <label for="checkMustChangePass" style="margin:0;font-weight:500;font-size:13px;cursor:pointer">
+                Require user to change password on next sign-in
+              </label>
+            </div>
+
+            <small class="helper" style="color:var(--muted)">
+              Setting a new password immediately invalidates all active web sessions for this account.
+            </small>
+
+            <div class="actions" style="margin-top:12px;justify-content:flex-end;gap:10px">
+              <button class="btn secondary" type="button" id="cancelSetPasswordBtn">Cancel</button>
+              <button class="btn" type="submit" id="saveSetPasswordBtn">Save Password</button>
+            </div>
+          </form>
+        </div>
+      </dialog>
+    `;
+  }
+
   // -------------------------------------------------------------
   // 4. REPORTS (4 Real SQLite Reports + CSV + Print)
   // -------------------------------------------------------------
   function renderReports() {
-    if (!principalState.reportsData && !principalState.reportsLoading) {
+    if (!principalState.reportsData && !principalState.reportsLoading && !principalState.reportsError) {
       fetchReports();
+    }
+
+    if (principalState.reportsError) {
+      return header('Institution Reports & Governance Analytics', 'Academic and administrative reporting') +
+        `<div class="grid">${errorCard(principalState.reportsError, "window.__retryPrincipal('reports')")}</div>`;
+    }
+
+    if (!principalState.reportsData || principalState.reportsLoading) {
+      return header('Institution Reports & Governance Analytics', 'Generating report summaries…') +
+        `<div class="grid">${loadingCard('Generating reports…')}</div>`;
     }
 
     const data = principalState.reportsData || {};
@@ -1039,15 +1415,21 @@ export function createPrincipalPortal(ctx) {
       </section>
     `;
 
-    // iOS Segmented Control between 4 Reports
+    // iOS Segmented Control between 4 Reports + Alumni Archive
     const reportTabs = `
       <nav class="segmented-control span-12" aria-label="Institution reports switcher" style="margin-bottom:16px">
         <button type="button" class="${reportKind === 'department-summary' ? 'active' : ''}" data-report-tab="department-summary">1. Dept & Academic Summary</button>
         <button type="button" class="${reportKind === 'attendance-health' ? 'active' : ''}" data-report-tab="attendance-health">2. Attendance Health & Defaulters</button>
         <button type="button" class="${reportKind === 'package-pipeline' ? 'active' : ''}" data-report-tab="package-pipeline">3. Approval & Locking Pipeline</button>
         <button type="button" class="${reportKind === 'progression' ? 'active' : ''}" data-report-tab="progression">4. Batch Progression & History</button>
+        <button type="button" class="${reportKind === 'alumni' ? 'active' : ''}" data-report-tab="alumni">5. Alumni Archive</button>
       </nav>
     `;
+
+    if (reportKind === 'alumni') {
+      return header('Institution Reports & Analytics', 'Official Alumni Archive & Consolidated S1–S8 Transcripts') +
+        `<div class="grid">${reportTabs}${cohortCtrl.renderAlumniArchiveSection()}</div>`;
+    }
 
     // Table Content
     const tableHeader = columns.map(c => `<th>${esc(c.label)}</th>`).join('');
@@ -1087,8 +1469,18 @@ export function createPrincipalPortal(ctx) {
   // 5. SECURITY & GOVERNANCE
   // -------------------------------------------------------------
   function renderSecurity() {
-    if (!principalState.securityData && !principalState.securityLoading) {
+    if (!principalState.securityData && !principalState.securityLoading && !principalState.securityError) {
       fetchSecurity();
+    }
+
+    if (principalState.securityError) {
+      return header('Security & Governance', 'Manage account credentials, active sessions, and oversee departmental security compliance.') +
+        `<div class="grid">${errorCard(principalState.securityError, "window.__retryPrincipal('security')")}</div>`;
+    }
+
+    if (!principalState.securityData || principalState.securityLoading) {
+      return header('Security & Governance', 'Manage account credentials, active sessions, and oversee departmental security compliance.') +
+        `<div class="grid">${loadingCard('Loading security & governance…')}</div>`;
     }
 
     const data = principalState.securityData || {};
@@ -1188,8 +1580,8 @@ export function createPrincipalPortal(ctx) {
     `;
 
     // Read-Only RBAC Governance Card
-    const permittedList = (governance.permitted || []).map(p => `<li style="margin-bottom:6px"><span style="color:var(--teal);margin-right:6px">✓</span> ${esc(p)}</li>`).join('');
-    const prohibitedList = (governance.prohibited || []).map(p => `<li style="margin-bottom:6px"><span style="color:var(--red);margin-right:6px">✕</span> <strong>Strict Boundary:</strong> ${esc(p)}</li>`).join('');
+    const permittedList = (governance.permitted || []).map(p => `<li style="margin-bottom:6px;display:flex;align-items:center;gap:6px"><span style="color:var(--teal)">${ietIcon('check')}</span> ${esc(p)}</li>`).join('');
+    const prohibitedList = (governance.prohibited || []).map(p => `<li style="margin-bottom:6px;display:flex;align-items:center;gap:6px"><span style="color:var(--red)">${ietIcon('x')}</span> <span><strong>Strict Boundary:</strong> ${esc(p)}</span></li>`).join('');
 
     const rbacCard = `
       <section class="card span-12 highlight-glass-card" style="padding:20px 24px">
@@ -1216,7 +1608,7 @@ export function createPrincipalPortal(ctx) {
     const auditRows = auditLogs.map(a => `
       <div class="row" style="padding:10px 0;border-bottom:1px solid var(--line-muted)">
         <div class="row-main">
-          <strong>${esc(a.action.replaceAll('_',' '))}</strong>
+          <strong>${esc(a.action.replaceAll('_', ' '))}</strong>
           <small>${esc(a.reason || `${a.entity_type} #${a.entity_id}`)} · Executed by ${esc(a.actor_name || 'Principal')}</small>
         </div>
         <small style="color:var(--muted);white-space:nowrap;font-size:11px">${esc(a.created_at.slice(0, 16))}</small>
@@ -1235,7 +1627,8 @@ export function createPrincipalPortal(ctx) {
 
     return header('Security & Governance', 'Account credential management, active sessions, and institutional governance boundaries.') +
       `<div class="grid">${pwdCard}${sessionsCard}${hodSecurityCard}${rbacCard}${auditCard}</div>` +
-      renderOneTimeModal();
+      renderOneTimeModal() +
+      renderSetPasswordModal();
   }
 
   // -------------------------------------------------------------
@@ -1433,30 +1826,210 @@ export function createPrincipalPortal(ctx) {
       };
     }
 
-    // 7. Reset HOD Password Trigger
-    document.querySelectorAll('[data-reset-hod-pwd]').forEach(btn => {
-      btn.onclick = async () => {
-        const id = Number(btn.dataset.resetHodPwd);
-        if (!confirm('Generate a one-time temporary password for this HOD account?')) return;
+    // 7. Edit HOD Modal Triggers & Form
+    document.querySelectorAll('[data-edit-hod]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.editHod);
+        const depts = principalState.hodsData?.departments || [];
+        const genDept = principalState.hodsData?.generalDept;
+        const dept = (genDept && genDept.id === id) ? genDept : depts.find(d => d.id === id);
+        if (!dept) return;
+
+        principalState.editHodModalData = {
+          id: dept.id,
+          name: dept.hod_name || '',
+          username: dept.username || '',
+          email: dept.email || '',
+          department_name: dept.name || ''
+        };
+        render();
+      };
+    });
+
+    const editHodForm = document.getElementById('editHodForm');
+    if (editHodForm) {
+      editHodForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const data = principalState.editHodModalData;
+        if (!data) return;
+        const fd = new FormData(editHodForm);
+        const body = {
+          name: String(fd.get('name') || '').trim(),
+          username: String(fd.get('username') || '').trim().toLowerCase(),
+          email: String(fd.get('email') || '').trim().toLowerCase()
+        };
+
+        const submitBtn = editHodForm.querySelector('button[type=submit]');
+        submitBtn.disabled = true;
         try {
-          const res = await api(`/api/principal/hods/${id}/reset-password`, {
-            method: 'POST',
-            body: '{}'
+          await api(`/api/principal/hods/${data.id}`, {
+            method: 'PUT',
+            body: JSON.stringify(body)
           });
-          toast('HOD password reset successfully.');
-          principalState.oneTimeModalData = {
-            name: res.name,
-            username: res.username,
-            temporaryPassword: res.temporaryPassword
-          };
-          render();
-        } catch (e) {
-          toast(e.message || 'Failed to reset password.', true);
+          toast(`Updated details for Head of ${data.department_name}!`);
+          principalState.editHodModalData = null;
+          await fetchHods();
+          await reloadState();
+        } catch (err) {
+          toast(err.message || 'Failed to update HOD.', true);
+          submitBtn.disabled = false;
+        }
+      };
+    }
+
+    const closeEditHod = document.getElementById('closeEditHodModalBtn');
+    if (closeEditHod) closeEditHod.onclick = () => { principalState.editHodModalData = null; render(); };
+    const cancelEditHod = document.getElementById('cancelEditHodBtn');
+    if (cancelEditHod) cancelEditHod.onclick = () => { principalState.editHodModalData = null; render(); };
+
+    // 8. Revoke / Relieve Active HOD Trigger
+    document.querySelectorAll('[data-revoke-hod]').forEach(btn => {
+      btn.onclick = async () => {
+        const id = Number(btn.dataset.revokeHod);
+        const depts = principalState.hodsData?.departments || [];
+        const genDept = principalState.hodsData?.generalDept;
+        const dept = (genDept && genDept.id === id) ? genDept : depts.find(d => d.id === id);
+        const name = dept?.hod_name || 'this Head of Department';
+        const deptName = dept?.name || 'the department';
+
+        if (!confirm(`Are you sure you want to relieve ${name} as Head of ${deptName}?\n\nThis will cleanly close their tenure and mark the department's HOD slot vacant while keeping all historical records intact.`)) {
+          return;
+        }
+
+        try {
+          await api(`/api/principal/hods/${id}/revoke`, {
+            method: 'POST',
+            body: JSON.stringify({ demoteToFaculty: true })
+          });
+          toast(`Relieved ${name}. The department's HOD slot is now vacant.`);
+          await fetchHods();
+          await reloadState();
+        } catch (err) {
+          toast(err.message || 'Failed to revoke HOD appointment.', true);
         }
       };
     });
 
-    // 8. HOD Appointment History Modal Triggers
+    // 9. Set / Reset Password Modal Triggers & Form
+    document.querySelectorAll('[data-reset-hod-pwd]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.resetHodPwd);
+        const depts = principalState.hodsData?.departments || [];
+        const genDept = principalState.hodsData?.generalDept;
+        const hodSecList = principalState.securityData?.hodSecurityList || [];
+
+        let target = (genDept && genDept.id === id) ? genDept : depts.find(d => d.id === id);
+        if (!target) {
+          target = hodSecList.find(h => h.staff_id === id);
+        }
+
+        const name = target?.hod_name || target?.legal_name || 'Department Head';
+        const username = target?.username || '';
+
+        principalState.setPasswordModalData = {
+          id,
+          name,
+          username,
+          role: 'Department Head'
+        };
+        render();
+      };
+    });
+
+    const setPassForm = document.getElementById('setPasswordForm');
+    if (setPassForm) {
+      // Helper function for strong password generation
+      const btnGen = document.getElementById('btnGenStrongPass');
+      if (btnGen) {
+        btnGen.onclick = () => {
+          const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+          const lower = 'abcdefghijkmnopqrstuvwxyz';
+          const digits = '23456789';
+          const symbols = '!@#$%^&*';
+          const all = upper + lower + digits + symbols;
+          let pass = '';
+          pass += upper[Math.floor(Math.random() * upper.length)];
+          pass += lower[Math.floor(Math.random() * lower.length)];
+          pass += digits[Math.floor(Math.random() * digits.length)];
+          pass += symbols[Math.floor(Math.random() * symbols.length)];
+          for (let i = 0; i < 10; i++) {
+            pass += all[Math.floor(Math.random() * all.length)];
+          }
+          const strong = pass.split('').sort(() => 0.5 - Math.random()).join('');
+          const inp = document.getElementById('inputNewPassword');
+          const conf = document.getElementById('inputConfirmPassword');
+          if (inp) inp.value = strong;
+          if (conf) conf.value = strong;
+          const helper = document.getElementById('passMatchHelper');
+          if (helper) helper.textContent = 'Strong 14-character password generated and matched.';
+        };
+      }
+
+      // Password visibility toggles
+      const togglePass = document.getElementById('toggleShowPass');
+      if (togglePass) {
+        togglePass.onclick = () => {
+          const inp = document.getElementById('inputNewPassword');
+          if (!inp) return;
+          inp.type = inp.type === 'password' ? 'text' : 'password';
+          togglePass.textContent = inp.type === 'password' ? 'Show' : 'Hide';
+        };
+      }
+      const toggleConf = document.getElementById('toggleShowConfirm');
+      if (toggleConf) {
+        toggleConf.onclick = () => {
+          const inp = document.getElementById('inputConfirmPassword');
+          if (!inp) return;
+          inp.type = inp.type === 'password' ? 'text' : 'password';
+          toggleConf.textContent = inp.type === 'password' ? 'Show' : 'Hide';
+        };
+      }
+
+      setPassForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const data = principalState.setPasswordModalData;
+        if (!data) return;
+        const pass = String(document.getElementById('inputNewPassword')?.value || '').trim();
+        const conf = String(document.getElementById('inputConfirmPassword')?.value || '').trim();
+        const chk = document.getElementById('checkMustChangePass');
+
+        if (pass.length < 8) {
+          toast('Password must be at least 8 characters long.', true);
+          return;
+        }
+        if (pass !== conf) {
+          toast('New password and confirmation password do not match.', true);
+          return;
+        }
+
+        const submitBtn = setPassForm.querySelector('button[type=submit]');
+        submitBtn.disabled = true;
+        try {
+          await api(`/api/principal/hods/${data.id}/reset-password`, {
+            method: 'POST',
+            body: JSON.stringify({
+              password: pass,
+              mustChangePassword: chk ? chk.checked : true
+            })
+          });
+          toast(`Password updated successfully for ${data.name}!`);
+          principalState.setPasswordModalData = null;
+          await fetchHods();
+          if (principalState.securityData) await fetchSecurity();
+          await reloadState();
+        } catch (err) {
+          toast(err.message || 'Failed to update password.', true);
+          submitBtn.disabled = false;
+        }
+      };
+    }
+
+    const closeSetPass = document.getElementById('closeSetPasswordModalBtn');
+    if (closeSetPass) closeSetPass.onclick = () => { principalState.setPasswordModalData = null; render(); };
+    const cancelSetPass = document.getElementById('cancelSetPasswordBtn');
+    if (cancelSetPass) cancelSetPass.onclick = () => { principalState.setPasswordModalData = null; render(); };
+
+    // 10. HOD Appointment History Modal Triggers
     document.querySelectorAll('[data-hod-history]').forEach(btn => {
       btn.onclick = () => {
         const deptId = btn.dataset.hodHistory ? Number(btn.dataset.hodHistory) : null;
@@ -1479,9 +2052,15 @@ export function createPrincipalPortal(ctx) {
     document.querySelectorAll('[data-report-tab]').forEach(btn => {
       btn.onclick = () => {
         principalState.activeReport = btn.dataset.reportTab;
-        fetchReports();
+        if (principalState.activeReport === 'alumni') {
+          cohortCtrl.loadAlumni(true);
+          render();
+        } else {
+          fetchReports();
+        }
       };
     });
+    cohortCtrl.wireAlumniEvents();
 
     const reportDept = document.getElementById('reportDeptFilter');
     if (reportDept) {
@@ -1503,7 +2082,93 @@ export function createPrincipalPortal(ctx) {
     if (exportCsvBtn) exportCsvBtn.onclick = exportReportCsv;
 
     const printBtn = document.getElementById('printReportBtn');
-    if (printBtn) printBtn.onclick = () => window.print();
+    if (printBtn) {
+      printBtn.onclick = () => {
+        const state = (typeof getState === 'function' ? getState() : null) || {};
+        const rows = (principalState.reportsData?.items || []).map((item, idx) => ({
+          sl_no: idx + 1,
+          reg_no: item.register_number || item.code || `REG-${idx + 1}`,
+          student_name: item.student_name || item.name || item.department_name || '—',
+          subject_summary_matrix: item.summary || item.details || `${item.department || ''} · ${item.active_students || ''} Students`,
+          overall_attendance_pct: item.attendance_rate !== undefined ? `${item.attendance_rate}%` : '—',
+          overall_eligibility: Number(item.attendance_rate || 100) >= 75 ? 'Eligible' : 'Attendance Shortage',
+          remarks: item.status || 'Active'
+        }));
+
+        const payload = {
+          metadata: {
+            academic_year: 'Current Academic Year',
+            scheme: 'Calicut University B.Tech Regulation',
+            department: principalState.reportFilterDepartmentId ? 'Filtered Department' : 'All Institutional Departments',
+            semester: principalState.reportFilterSemesterNo ? `Semester ${principalState.reportFilterSemesterNo}` : 'All Semesters',
+            student_count: rows.length
+          },
+          rows,
+          signatures_data: {
+            principal: state.user?.name || 'Principal, IET Calicut'
+          }
+        };
+
+        if (window.IETPrintEngine?.openPrintPreview) {
+          window.IETPrintEngine.openPrintPreview('consolidated_batch_sheet', payload);
+        } else {
+          window.print();
+        }
+      };
+    }
+
+    // Principal Attendance Unlock Request Handlers (Escalated HoDs)
+    document.querySelectorAll('[data-approve-principal-unlock]').forEach(b => {
+      b.onclick = async () => {
+        const id = Number(b.dataset.approvePrincipalUnlock);
+        if (!confirm('Approve this escalated HoD attendance unlock request? This grants a single 24-hour editing window.')) return;
+        b.disabled = true;
+        try {
+          const res = await api(`/api/principal/attendance-unlock-requests/${id}/approve`, { method: 'POST', body: '{}' });
+          toast(res.message || 'HoD unlock request approved.');
+          await fetchPrincipalUnlockRequests();
+        } catch (e) {
+          toast(e.message, true);
+          b.disabled = false;
+        }
+      };
+    });
+
+    document.querySelectorAll('[data-open-reject-principal-unlock]').forEach(b => {
+      b.onclick = () => {
+        principalState.rejectUnlockModalData = { id: Number(b.dataset.openRejectPrincipalUnlock) };
+        render();
+      };
+    });
+
+    const closePrincRejectUnlock = document.getElementById('closePrincRejectUnlockBtn');
+    if (closePrincRejectUnlock) closePrincRejectUnlock.onclick = () => { principalState.rejectUnlockModalData = null; render(); };
+    const cancelPrincRejectUnlock = document.getElementById('cancelPrincRejectUnlockBtn');
+    if (cancelPrincRejectUnlock) cancelPrincRejectUnlock.onclick = () => { principalState.rejectUnlockModalData = null; render(); };
+
+    const rejectPrincUnlockForm = document.getElementById('rejectPrincipalUnlockForm');
+    if (rejectPrincUnlockForm) {
+      rejectPrincUnlockForm.onsubmit = async e => {
+        e.preventDefault();
+        const f = e.currentTarget;
+        const id = f.requestId.value;
+        const note = f.reviewNote.value.trim();
+        const btn = document.getElementById('confirmPrincRejectUnlockBtn');
+        if (btn) btn.disabled = true;
+        try {
+          await api(`/api/principal/attendance-unlock-requests/${id}/reject`, {
+            method: 'POST',
+            body: JSON.stringify({ reviewNote: note })
+          });
+          principalState.rejectUnlockModalData = null;
+          toast('HoD unlock request rejected.');
+          await fetchPrincipalUnlockRequests();
+        } catch (err) {
+          toast(err.message, true);
+          if (btn) btn.disabled = false;
+        }
+      };
+    }
   }
 
   return {

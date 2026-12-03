@@ -1,5 +1,18 @@
 const fs = require('node:fs');
 const path = require('node:path');
+
+// Safely load .env if present
+try {
+  if (typeof process.loadEnvFile === 'function') {
+    const envPath = path.resolve(__dirname, '../.env');
+    if (fs.existsSync(envPath)) {
+      process.loadEnvFile(envPath);
+    }
+  }
+} catch {
+  // Ignore
+}
+
 const { DatabaseSync } = require('node:sqlite');
 const { bootstrapProductionDb } = require('../bootstrap');
 const { decryptField, hashLookup } = require('../crypto-utils');
@@ -47,8 +60,8 @@ for (const name of migrations) {
 console.log('[reset-clean-db] Bootstrapping clean production foundation...');
 bootstrapProductionDb(db);
 
-// 4. Checkpoint WAL
-db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+// 4. Checkpoint WAL and VACUUM
+db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM;');
 
 // 5. Query and verify all table counts
 const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name);

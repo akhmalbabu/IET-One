@@ -1,34 +1,309 @@
 import { pageSlugs, roleSlugs, roleNames, pathFor as typedPathFor, viewFor as typedViewFor, roleForPath as typedRoleForPath } from './routes.js';
+import { ietIcon, navIconMap } from './icons.js';
 import { createAdminPortal } from './admin-portal-ui.js';
 import { createPrincipalPortal } from './principal-portal-ui.js';
 import { createHodPortal } from './hod-portal-ui.js';
 import { createFacultyPortal } from './faculty-portal-ui.js';
 import { createStudentPortal } from './student-portal-ui.js';
 const API_BASE_URL=''; // Keep relative for the website; set one absolute origin for a wrapped app.
+const isCapacitor = typeof window !== 'undefined' && !!(window.Capacitor?.isNativePlatform?.() || window.Capacitor?.platform === 'android' || window.Capacitor?.platform === 'ios');
+
+// SWR in-memory client cache (30s TTL, invalidated on mutation or logout)
+const apiCache = new Map();
+const CACHE_TTL_MS = 30000;
+
+export function clearApiCache() {
+  apiCache.clear();
+}
+
 const app=document.getElementById('app');let csrfToken='';let state=null;let currentView='Overview';let activeRole='';let toastTimer=0;let drawerWasOpen=false;let adminCtrl=null;let principalCtrl=null;let hodCtrl=null;let facultyCtrl=null;let studentCtrl=null;
 const esc=(x)=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(msg,error=false){const t=document.getElementById('toast');if(!t)return;clearTimeout(toastTimer);t.textContent=msg;t.className='toast show'+(error?' error':'');toastTimer=setTimeout(()=>t.className='toast',3200)}
-function apiAddress(path){return API_BASE_URL?new URL(path,API_BASE_URL).toString():path}
-async function api(url,options={}){const opts={...options,headers:{'Content-Type':'application/json',...(options.headers||{})},credentials:API_BASE_URL?'include':'same-origin'};if(!['GET','HEAD'].includes((opts.method||'GET').toUpperCase())&&csrfToken)opts.headers['x-csrf-token']=csrfToken;const r=await fetch(apiAddress(url),opts);let data={};try{data=await r.json()}catch{}if(!r.ok){const error=new Error(data.error||`Request failed (${r.status})`);error.status=r.status;throw error}return data}
-function loginView(){if(location.pathname!=='/login')history.replaceState({view:'login'},'','/login');app.innerHTML=`<main class="login-page"><section class="login-art"><div><img class="login-seal" src="/logo.png" alt="University of Calicut seal"><h1>Academic operations, clearly connected.</h1><p>IET One brings student records, attendance, marks, and academic approvals into one secure workspace.</p></div><small>University of Calicut · IET One</small></section><section class="login-panel"><div class="login-box"><h2>Sign in</h2><p class="sub">Use your institution-provided account.</p><form class="form" id="loginForm"><div class="field"><label for="username">Register number or staff ID</label><input id="username" name="username" autocomplete="username" required autofocus></div><div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required></div><button class="btn" type="submit">Continue securely</button><p class="helper">Access is limited by your assigned role and academic scope.</p></form></div></section></main>`;
+function apiAddress(path){
+  const base = (isCapacitor && window.IET_CONFIG?.apiBaseUrl) ? window.IET_CONFIG.apiBaseUrl : API_BASE_URL;
+  return base ? new URL(path, base).toString() : path;
+}
+
+// Online / Offline monitor banner
+function initNetworkMonitoring() {
+  if (typeof document === 'undefined') return;
+  let banner = document.getElementById('networkStatusBanner');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'networkStatusBanner';
+    banner.className = 'network-banner hidden';
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    document.body.prepend(banner);
+  }
+
+  let bannerTimer = null;
+  function showBanner(text, type, autoHide = false) {
+    clearTimeout(bannerTimer);
+    banner.textContent = text;
+    banner.className = `network-banner ${type}`;
+    if (autoHide) {
+      bannerTimer = setTimeout(() => {
+        banner.className = 'network-banner hidden';
+      }, 3500);
+    }
+  }
+
+  window.addEventListener('offline', () => {
+    showBanner('You are currently offline. Showing cached academic data.', 'offline', false);
+  });
+
+  window.addEventListener('online', () => {
+    showBanner('Back online. Reconnected to IET One.', 'online', true);
+  });
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    showBanner('You are currently offline. Showing cached academic data.', 'offline', false);
+  }
+}
+initNetworkMonitoring();
+
+// Theme Controller (Light / Dark Mode with instant localStorage persistence)
+export function getTheme() {
+  return document.documentElement.getAttribute('data-theme') || (typeof localStorage !== 'undefined' && localStorage.getItem('iet_theme')) || (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+
+export function setTheme(theme) {
+  const root = document.documentElement;
+  root.classList.add('theme-switching');
+  root.setAttribute('data-theme', theme);
+  try { localStorage.setItem('iet_theme', theme); } catch (e) {}
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#0B0E14' : '#F2F4F8');
+  updateThemeToggles();
+
+  // Force synchronous layout flush so colors apply in a single paint without transition lag
+  void root.offsetHeight;
+
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      root.classList.remove('theme-switching');
+    });
+  });
+}
+
+export function toggleTheme() {
+  const current = getTheme();
+  setTheme(current === 'dark' ? 'light' : 'dark');
+}
+
+function updateThemeToggles() {
+  const isDark = getTheme() === 'dark';
+  const icon = isDark ? 'sun' : 'moon';
+  const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
+  document.querySelectorAll('[data-theme-toggle]').forEach(btn => {
+    btn.innerHTML = ietIcon(icon);
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', label);
+  });
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', (e) => {
+    const toggleBtn = e.target.closest('[data-theme-toggle]');
+    if (toggleBtn) {
+      toggleTheme();
+    }
+  });
+}
+
+// Centralized resilient API fetch with 8000ms AbortController timeout & safe JSON/HTML handling
+async function api(url, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const cacheKey = `${method}:${url}`;
+
+  // SWR: return cached GET data immediately if fresh (< 30s)
+  if (method === 'GET' && !options.noCache && !options.forceRefresh) {
+    const cached = apiCache.get(cacheKey);
+    if (cached && (Date.now() - cached.timestamp < CACHE_TTL_MS)) {
+      return cached.data;
+    }
+  }
+
+  const timeoutMs = options.timeout ?? 8000;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
+  if (options.signal) {
+    options.signal.addEventListener('abort', () => controller.abort(options.signal.reason), { once: true });
+  }
+
+  const opts = {
+    ...options,
+    signal: controller.signal,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    },
+    credentials:API_BASE_URL?'include':'same-origin'
+  };
+
+  if (!['GET', 'HEAD'].includes(method) && csrfToken) {
+    opts.headers['x-csrf-token'] = csrfToken;
+  }
+
+  let r;
+  try {
+    r = await fetch(apiAddress(url), opts);
+  } catch (err) {
+    clearTimeout(timeoutId);
+    if (err.name === 'AbortError' || controller.signal.aborted) {
+      const error = new Error('Network request timed out. Please check your connection and retry.');
+      error.isTimeout = true;
+      error.status = 408;
+      throw error;
+    }
+    const error = new Error(err.message || 'Unable to connect to IET One. Check your network.');
+    error.status = 0;
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  let data = {};
+  const contentType = r.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    try {
+      data = await r.json();
+    } catch {
+      data = {};
+    }
+  } else {
+    try {
+      const text = await r.text();
+      if (text.startsWith('{') || text.startsWith('[')) {
+        data = JSON.parse(text);
+      } else if (!r.ok) {
+        data = { error: r.status === 404 ? 'Resource not found.' : (r.status >= 500 ? 'Server is temporarily unavailable. Please try again.' : `Request failed (${r.status})`) };
+      }
+    } catch {
+      data = {};
+    }
+  }
+
+  if (!r.ok) {
+    const error = new Error(data.error || (r.status === 404 ? 'Resource not found.' : (r.status >= 500 ? 'Server error occurred.' : `Request failed (${r.status})`)));
+    error.status = r.status;
+    throw error;
+  }
+
+  if (method === 'GET' && !options.noCache) {
+    apiCache.set(cacheKey, { data, timestamp: Date.now() });
+  }
+
+  // Any mutation clears cache
+  if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
+    apiCache.clear();
+  }
+
+  return data;
+}
+
+function errorCard(message, retryCallbackStr) {
+  return `<div class="card span-12 error-card">
+    <div class="error-card-inner">
+      <div class="error-card-icon" aria-hidden="true">${ietIcon('alert-triangle', 'iet-icon-lg')}</div>
+      <div class="error-card-body">
+        <h3 class="error-card-title">Unable to load content</h3>
+        <p class="error-card-text">${esc(message || 'An unexpected network error occurred.')}</p>
+      </div>
+      ${retryCallbackStr ? `<button class="btn small error-retry-btn" type="button" onclick="${esc(retryCallbackStr)}">Retry</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function loadingCard(message = 'Loading…') {
+  return `<div class="card span-12 loading-card">
+    <div class="loader-spinner" aria-hidden="true"></div>
+    <p class="loading-label">${esc(message)}</p>
+  </div>`;
+}
+function loginView(){if(location.pathname!=='/login')history.replaceState({view:'login'},'','/login');app.innerHTML=`<main class="login-page"><section class="login-art"><div><img class="login-seal" src="/logo.png" alt="University of Calicut seal"><h1>Academic operations, clearly connected.</h1><p>IET One brings student records, attendance, marks, and academic approvals into one secure workspace.</p></div><small>University of Calicut · IET One</small></section><section class="login-panel"><div class="login-box"><div style="display:flex;justify-content:flex-end;margin-bottom:12px"><button class="theme-toggle-btn" data-theme-toggle type="button" aria-label="${getTheme()==='dark'?'Switch to light theme':'Switch to dark theme'}" title="${getTheme()==='dark'?'Switch to light theme':'Switch to dark theme'}">${ietIcon(getTheme()==='dark'?'sun':'moon')}</button></div><h2>Sign in</h2><p class="sub">Use your institution-provided account.</p><form class="form" id="loginForm"><div class="field"><label for="username">Register number or staff ID</label><input id="username" name="username" autocomplete="username" required autofocus></div><div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required></div><button class="btn" type="submit">Continue securely</button><p class="helper">Access is limited by your assigned role and academic scope.</p></form></div></section></main>`;
  document.getElementById('loginForm').addEventListener('submit',async e=>{e.preventDefault();const button=e.currentTarget.querySelector('button');button.disabled=true;button.textContent='Signing in…';try{await api('/api/auth/login',{method:'POST',body:JSON.stringify({username:e.currentTarget.username.value,password:e.currentTarget.password.value})});await load();}catch(err){toast(err.message,true);button.disabled=false;button.textContent='Continue securely';}})}
-function role(){return state?.user?.roles?.find(x=>x.role_code===activeRole)?.role_code||state?.user?.roles?.[0]?.role_code||'STUDENT'}
+function getDistinctPortalRoles(){if(!state?.user?.roles)return[];const portalRoles=[];for(const r of state.user.roles){const code=(r.role_code==='CLASS_TUTOR')?'FACULTY':r.role_code;if(['INSTITUTION_ADMIN','PRINCIPAL','DEPARTMENT_HEAD','FACULTY','STUDENT'].includes(code)){if(!portalRoles.includes(code))portalRoles.push(code);}}return portalRoles;}
+function role(){if(activeRole){if(state?.user?.roles?.some(x=>x.role_code===activeRole))return activeRole;if(activeRole==='FACULTY'&&state?.user?.roles?.some(x=>x.role_code==='CLASS_TUTOR'))return 'FACULTY';}return state?.user?.roles?.[0]?.role_code||'STUDENT'}
 function pathFor(view,roleCode=role()){return typedPathFor(roleCode,view)}
 function viewFor(path,roleCode=role()){return typedViewFor(roleCode,path)}
 function roleForPath(path){return typedRoleForPath(path)}
-async function load(){try{const me=await api('/api/me');csrfToken=me.csrfToken;state=await api('/api/workspace');const requestedRole=roleForPath(location.pathname);activeRole=state.user.roles.some(x=>x.role_code===requestedRole)?requestedRole:(state.user.roles.some(x=>x.role_code===activeRole)?activeRole:state.user.roles[0]?.role_code||'STUDENT');currentView=viewFor(location.pathname,activeRole)||'Overview';if(!viewFor(location.pathname,activeRole))history.replaceState({view:'Overview'},'',pathFor('Overview',activeRole));render()}catch(error){state=null;activeRole='';currentView='Overview';adminCtrl=null;principalCtrl=null;hodCtrl=null;facultyCtrl=null;studentCtrl=null;if(error.status===401){loginView();return}app.innerHTML=`<main class="load-error"><img src="/icons/iet-one-192.png" width="56" height="56" alt=""><h1>We couldn’t connect to IET One</h1><p>Check your connection and try again. Your sign-in details and academic records have not been cached.</p><button class="btn" type="button" onclick="location.reload()">Try again</button></main>`}}
+async function load(){
+  const bootController = new AbortController();
+  const bootTimer = setTimeout(() => bootController.abort(), 5000);
+  try {
+    const me = await api('/api/auth/me', { signal: bootController.signal, timeout: 5000 }).catch(async () => {
+      return await api('/api/me', { signal: bootController.signal, timeout: 5000 });
+    });
+    clearTimeout(bootTimer);
+    csrfToken = me.csrfToken;
+    state = await api('/api/workspace', { signal: bootController.signal, timeout: 5000 });
+    const requestedRole = roleForPath(location.pathname);
+    activeRole = state.user.roles.some(x => x.role_code === requestedRole)
+      ? requestedRole
+      : (state.user.roles.some(x => x.role_code === activeRole)
+        ? activeRole
+        : state.user.roles[0]?.role_code || 'STUDENT');
+    currentView = viewFor(location.pathname, activeRole) || 'Overview';
+    const isGenHod = activeRole === 'DEPARTMENT_HEAD' && (state?.isGeneral || state?.department?.is_general === 1 || state?.department?.code === 'EN' || state?.isGeneralHod);
+    if (isGenHod && ['Subjects Setup', 'Subject setup', 'Class Tutor Assignment', 'Tutor assignment', 'Approvals', 'Progression'].includes(currentView)) {
+      currentView = 'Overview';
+      history.replaceState({ view: 'Overview' }, '', pathFor('Overview', activeRole));
+    } else if (!viewFor(location.pathname, activeRole)) {
+      history.replaceState({ view: 'Overview' }, '', pathFor('Overview', activeRole));
+    }
+    render();
+  } catch (error) {
+    clearTimeout(bootTimer);
+    state = null;
+    activeRole = '';
+    currentView = 'Overview';
+    adminCtrl = null;
+    principalCtrl = null;
+    hodCtrl = null;
+    facultyCtrl = null;
+    studentCtrl = null;
+    if (error.status === 401 || error.isTimeout || error.name === 'AbortError' || error.status === 0) {
+      loginView();
+      if (error.isTimeout || error.name === 'AbortError') {
+        toast('Connection timed out. Please sign in.', true);
+      }
+      return;
+    }
+    app.innerHTML = `<main class="load-error">
+      <img src="/icons/iet-one-192.png" width="56" height="56" alt="IET One">
+      <h1>We couldn’t connect to IET One</h1>
+      <p>Check your connection and try again. Your sign-in details and academic records have not been cached.</p>
+      <div style="display:flex;gap:12px;margin-top:16px;">
+        <button class="btn" type="button" onclick="location.reload()">Try again</button>
+        <button class="btn secondary" type="button" id="fallbackLoginBtn">Sign In</button>
+      </div>
+    </main>`;
+    document.getElementById('fallbackLoginBtn')?.addEventListener('click', () => loginView());
+  } finally {
+    clearTimeout(bootTimer);
+    const bootEl = document.querySelector('.boot');
+    if (bootEl && app.contains(bootEl)) {
+      loginView();
+    }
+  }
+}
 function badge(status){let c=['APPROVED','ACTIVE','ACCEPTED_BY_TUTOR'].includes(status)?'ok':['RETURNED','RETURNED_TO_FACULTY','RETURNED_BY_HOD','DENIED'].includes(status)?'bad':['PENDING','SUBMITTED_TO_TUTOR','IN_HOD_PACKAGE','SUBMITTED_TO_HOD','DRAFT','PARTIALLY_APPROVED'].includes(status)?'warn':'';return `<span class="badge ${c}">${esc(String(status||'').replaceAll('_',' '))}</span>`}
-function primaryNav(r){const choices={INSTITUTION_ADMIN:['Overview','Academic Setup','Accounts','Security'],PRINCIPAL:['Overview','Departments','HoD Recruitment & Assign','Reports','Security'],DEPARTMENT_HEAD:['Overview','Staff Recruitment','Subjects Setup','Approvals','My Teaching'],FACULTY:state?.isClassTutor?['My Teaching','My Class']:['My Teaching'],CLASS_TUTOR:['My Teaching','My Class'],STUDENT:['Overview','My Records','Attendance','Profile','Security']};return (choices[r]||['Overview']).filter(name=>pageSlugs[r]?.[name])}
-function shell(body){const r=role(),nav=(r==='FACULTY'||r==='CLASS_TUTOR')?(state?.isClassTutor?['My Teaching','My Class']:['My Teaching']):Object.keys(pageSlugs[r]||{}),primary=primaryNav(r);document.body.classList.toggle('student-theme',r==='STUDENT');app.innerHTML=`<div class="shell"><aside class="sidebar" id="mainSidebar" aria-label="${esc(roleNames[r]||r)} navigation"><div class="brand"><img src="/logo.png" alt=""><div><strong>IET ONE</strong><small>${r==='STUDENT'?(state?.studentProfile?.register_number?`${esc(state.studentProfile.register_number)} · ${esc(state.studentProfile.program_code||'CSE')} · S${state.studentProfile.current_semester||1}`:'Student Portal'):(state?.isClassTutor&&(r==='FACULTY'||r==='CLASS_TUTOR')?`Class Tutor · ${esc(state?.tutorClass?.class_name||'Assigned Class')}`:'Academic portal')}</small></div><button class="icon-button drawer-close" id="closeNav" type="button" aria-label="Close navigation">×</button></div><nav class="nav" aria-label="Main navigation">${nav.map(n=>`<a data-nav="${esc(n)}" href="${pathFor(n)}" class="${currentView===n?'active':''}" ${currentView===n?'aria-current="page"':''}>${esc(n)}</a>`).join('')}</nav><div class="sidebar-foot">University of Calicut<span>Role: ${esc(roleNames[r]||r)}</span></div></aside><button class="nav-scrim" id="navScrim" type="button" aria-label="Close navigation" tabindex="-1"></button><section class="main"><header class="topbar"><div class="top-actions"><button class="mobile-toggle" id="navToggle" type="button" aria-label="Open navigation" aria-controls="mainSidebar" aria-expanded="false"><span aria-hidden="true">☰</span></button><a class="mobile-brand" href="${pathFor('Overview')}" data-nav="Overview"><img src="/icons/iet-one-192.png" width="32" height="32" alt=""><strong>IET One</strong></a><span class="crumb">${esc(roleNames[r]||r)} <span aria-hidden="true">/</span> ${esc(currentView)}</span></div><div class="top-actions"><span class="who">${esc(state.user.name)}</span><span class="avatar" aria-hidden="true">${esc(state.user.name.split(' ').map(x=>x[0]).slice(0,2).join('').toUpperCase())}</span><button class="btn secondary signout" id="logout" type="button">Sign out</button></div></header><main class="content">${body}</main></section><nav class="bottom-nav" aria-label="Quick navigation">${primary.map(n=>`<a data-nav="${esc(n)}" href="${pathFor(n)}" class="${currentView===n?'active':''}" ${currentView===n?'aria-current="page"':''}><span class="bottom-glyph" aria-hidden="true">${navGlyph(n)}</span><span>${esc(n)}</span></a>`).join('')}<button class="bottom-more ${primary.includes(currentView)?'':'active'}" id="mobileMore" type="button" aria-controls="mainSidebar" aria-expanded="false"><span class="bottom-glyph" aria-hidden="true">•••</span><span>More</span></button></nav></div>`;document.querySelectorAll('[data-nav]').forEach(a=>a.addEventListener('click',e=>{if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();if(a.dataset.nav===currentView){closeDrawer();return}history.pushState({view:a.dataset.nav},'',a.getAttribute('href'));currentView=a.dataset.nav;closeDrawer();render();if(window.matchMedia('(max-width:1023px)').matches)document.getElementById('navToggle')?.focus()}));const toggle=document.getElementById('navToggle'),more=document.getElementById('mobileMore'),close=document.getElementById('closeNav'),scrim=document.getElementById('navScrim');toggle.onclick=()=>setDrawer(!document.body.classList.contains('nav-open'));more.onclick=()=>setDrawer(true);close.onclick=()=>setDrawer(false);scrim.onclick=()=>setDrawer(false);document.getElementById('logout').onclick=async()=>{try{await api('/api/auth/logout',{method:'POST'})}finally{csrfToken='';state=null;activeRole='';adminCtrl=null;principalCtrl=null;hodCtrl=null;facultyCtrl=null;studentCtrl=null;history.replaceState({view:'login'},'','/login');loginView()}};wireForms();setDrawer(false)}
-function navGlyph(name){const glyphs={Overview:'⌂','Principal Recruiter':'✦','Scheme Creation':'◈','Department Creation':'▦','Academic Year':'📅','Academic Setup':'⌘',Accounts:'◎',Audit:'≋',Security:'⌑',Departments:'▦','HoD Recruitment & Assign':'✦','Staff Recruitment':'👥','Subjects Setup':'📚','Class Tutor Assignment':'🎓',Subjects:'◈','Academic setup':'⌘',Students:'♙',Staff:'♧',Reports:'▤','Subject setup':'◈','Tutor assignment':'♧',Approvals:'✓',Progression:'↗','My teaching':'▣','My Teaching':'▣',Submissions:'⇧','My Class':'▦',Admissions:'＋','Activity Attendance':'◷',Profile:'♙','My Records':'▤',Attendance:'◷'};return glyphs[name]||'•'}
-function goTo(viewName){currentView=viewName;history.pushState({view:viewName},'',pathFor(viewName));closeDrawer();render()}
+function primaryNav(r){const isGenHod=r==='DEPARTMENT_HEAD'&&(state?.isGeneral||state?.department?.is_general===1||state?.department?.code==='EN'||state?.isGeneralHod);const choices={INSTITUTION_ADMIN:['Overview','Academic Setup','Accounts','Security'],PRINCIPAL:['Overview','Departments','HoD Recruitment & Assign','Reports','Security'],DEPARTMENT_HEAD:isGenHod?['Overview','Staff Recruitment','My Teaching','Reports','Security']:['Overview','Staff Recruitment','Subjects Setup','Approvals','My Teaching'],FACULTY:state?.isClassTutor?['My Teaching','My Class']:['My Teaching'],CLASS_TUTOR:['My Teaching','My Class'],STUDENT:['Overview','My Records','Attendance','Profile','Security']};return (choices[r]||['Overview']).filter(name=>pageSlugs[r]?.[name])}
+function shell(body){const r=role(),isGenHod=r==='DEPARTMENT_HEAD'&&(state?.isGeneral||state?.department?.is_general===1||state?.department?.code==='EN'||state?.isGeneralHod),nav=(r==='FACULTY'||r==='CLASS_TUTOR')?(state?.isClassTutor?['My Teaching','My Class']:['My Teaching']):(isGenHod?['Overview','Staff Recruitment','My Teaching','Reports','Security']:Object.keys(pageSlugs[r]||{})),primary=primaryNav(r),distinctRoles=getDistinctPortalRoles();document.body.classList.toggle('student-theme',r==='STUDENT');app.innerHTML=`<div class="shell"><aside class="sidebar" id="mainSidebar" aria-label="${esc(roleNames[r]||r)} navigation"><div class="brand"><img src="/logo.png" alt=""><div><strong>IET ONE</strong><small>${r==='STUDENT'?(state?.studentProfile?.register_number?`${esc(state.studentProfile.register_number)} · ${esc(state.studentProfile.program_code||'CSE')} · S${state.studentProfile.current_semester||1}`:'Student Portal'):(state?.isClassTutor&&(r==='FACULTY'||r==='CLASS_TUTOR')?`Class Tutor · ${esc(state?.tutorClass?.class_name||'Assigned Class')}`:'Academic portal')}</small></div><button class="icon-button drawer-close" id="closeNav" type="button" aria-label="Close navigation">${ietIcon('x')}</button></div><nav class="nav" aria-label="Main navigation">${nav.map(n=>`<a data-nav="${esc(n)}" href="${pathFor(n)}" class="${currentView===n?'active':''}" ${currentView===n?'aria-current="page"':''}>${ietIcon(navIconMap[n]||'overview')}${esc(n)}</a>`).join('')}</nav><div class="sidebar-foot"><div>University of Calicut</div><span>Role: ${esc(roleNames[r]||r)}</span>${distinctRoles.length>1?`<div class="role-switcher-wrap"><label for="sidebarRoleSelect" class="role-switch-label">Switch Portal</label><select id="sidebarRoleSelect" class="role-switch-select" aria-label="Switch active portal">${distinctRoles.map(c=>`<option value="${c}" ${r===c?'selected':''}>${esc(roleNames[c]||c)}</option>`).join('')}</select></div>`:''}</div></aside><button class="nav-scrim" id="navScrim" type="button" aria-label="Close navigation" tabindex="-1"></button><section class="main"><header class="topbar"><div class="top-actions"><button class="mobile-toggle" id="navToggle" type="button" aria-label="Open navigation" aria-controls="mainSidebar" aria-expanded="false"><span aria-hidden="true">${ietIcon('menu')}</span></button><a class="mobile-brand" href="${pathFor('Overview')}" data-nav="Overview"><img src="/icons/iet-one-192.png" width="32" height="32" alt=""><strong>IET One</strong></a><span class="crumb">${esc(roleNames[r]||r)} <span aria-hidden="true">/</span> ${esc(currentView)}</span></div><div class="top-actions"><span class="who">${esc(state.user.name)}</span><span class="avatar" aria-hidden="true">${esc(state.user.name.split(' ').map(x=>x[0]).slice(0,2).join('').toUpperCase())}</span>${distinctRoles.length>1?`<div class="topbar-role-switch"><select id="topbarRoleSelect" class="role-switch-select topbar-role-select" aria-label="Switch active portal">${distinctRoles.map(c=>`<option value="${c}" ${r===c?'selected':''}>${esc(roleNames[c]||c)}</option>`).join('')}</select></div>`:''}<button class="theme-toggle-btn" data-theme-toggle type="button" aria-label="${getTheme()==='dark'?'Switch to light theme':'Switch to dark theme'}" title="${getTheme()==='dark'?'Switch to light theme':'Switch to dark theme'}">${ietIcon(getTheme()==='dark'?'sun':'moon')}</button><button class="btn secondary signout" id="logout" type="button">${ietIcon('log-out')}Sign out</button></div></header><main class="content">${body}</main></section><nav class="bottom-nav" aria-label="Quick navigation">${primary.map(n=>`<a data-nav="${esc(n)}" href="${pathFor(n)}" class="${currentView===n?'active':''}" ${currentView===n?'aria-current="page"':''}><span class="bottom-glyph" aria-hidden="true">${navGlyph(n)}</span><span>${esc(n)}</span></a>`).join('')}<button class="bottom-more ${primary.includes(currentView)?'':'active'}" id="mobileMore" type="button" aria-controls="mainSidebar" aria-expanded="false"><span class="bottom-glyph" aria-hidden="true">${ietIcon('more-horizontal')}</span><span>More</span></button></nav></div>`;document.querySelectorAll('[data-nav]').forEach(a=>a.addEventListener('click',e=>{if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();if(a.dataset.nav===currentView){closeDrawer();return}history.pushState({view:a.dataset.nav},'',a.getAttribute('href'));currentView=a.dataset.nav;closeDrawer();render();if(window.matchMedia('(max-width:1023px)').matches)document.getElementById('navToggle')?.focus()}));const toggle=document.getElementById('navToggle'),more=document.getElementById('mobileMore'),close=document.getElementById('closeNav'),scrim=document.getElementById('navScrim');toggle.onclick=()=>setDrawer(!document.body.classList.contains('nav-open'));more.onclick=()=>setDrawer(true);close.onclick=()=>setDrawer(false);scrim.onclick=()=>setDrawer(false);const handleRoleChange=(e)=>{const nextRole=e.target.value;if(nextRole&&nextRole!==role()){activeRole=nextRole;currentView='Overview';history.pushState({view:'Overview'},'',pathFor('Overview',activeRole));closeDrawer();render()}};document.getElementById('sidebarRoleSelect')?.addEventListener('change',handleRoleChange);document.getElementById('topbarRoleSelect')?.addEventListener('change',handleRoleChange);document.getElementById('logout').onclick=async()=>{try{await api('/api/auth/logout',{method:'POST'})}finally{clearApiCache();csrfToken='';state=null;activeRole='';adminCtrl=null;principalCtrl=null;hodCtrl=null;facultyCtrl=null;studentCtrl=null;history.replaceState({view:'login'},'','/login');loginView()}};wireForms();setDrawer(false)}
+function navGlyph(name){return ietIcon(navIconMap[name]||'overview');}
+function goTo(viewName){const r=role(),isGenHod=r==='DEPARTMENT_HEAD'&&(state?.isGeneral||state?.department?.is_general===1||state?.department?.code==='EN'||state?.isGeneralHod);if(isGenHod&&['Subjects Setup','Subject setup','Class Tutor Assignment','Tutor assignment','Approvals','Progression'].includes(viewName)){currentView='Overview';history.pushState({view:'Overview'},'',pathFor('Overview',r));closeDrawer();render();return;}currentView=viewName;history.pushState({view:viewName},'',pathFor(viewName));closeDrawer();render()}
 function setDrawer(open){const wasOpen=drawerWasOpen;drawerWasOpen=open;document.body.classList.toggle('nav-open',open);const sidebar=document.getElementById('mainSidebar'),main=document.querySelector('.main'),bottom=document.querySelector('.bottom-nav'),isMobile=window.matchMedia('(max-width:1023px)').matches;if(sidebar){sidebar.toggleAttribute('inert',isMobile&&!open);sidebar.setAttribute('aria-hidden',String(isMobile&&!open))}if(main){main.toggleAttribute('inert',isMobile&&open);main.setAttribute('aria-hidden',String(isMobile&&open))}if(bottom)bottom.toggleAttribute('inert',isMobile&&open);document.getElementById('navToggle')?.setAttribute('aria-expanded',String(open));document.getElementById('mobileMore')?.setAttribute('aria-expanded',String(open));document.getElementById('navToggle')?.setAttribute('aria-label',open?'Close navigation':'Open navigation');if(isMobile&&open&&!wasOpen)document.getElementById('closeNav')?.focus();else if(isMobile&&!open&&wasOpen)document.getElementById('navToggle')?.focus()}
 function closeDrawer(){setDrawer(false)}
 function card(title,body,span='span-6'){return `<section class="card ${span}"><h2 class="section-title">${title}</h2>${body}</section>`}
 function metric(label,value){return `<section class="card kpi-card"><div class="metric-label">${label}</div><div class="metric">${esc(value)}</div></section>`}
 function header(title,desc){return `<div class="page-head"><div><h1>${title}</h1><p class="sub">${desc}</p></div></div>`}
 function empty(text){return `<div class="empty">${esc(text)}</div>`}
-function render(){const r=role();let body='';if(!adminCtrl&&state){adminCtrl=createAdminPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render});}if(!principalCtrl&&state){principalCtrl=createPrincipalPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render});}if(!hodCtrl&&state){hodCtrl=createHodPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render});}if(!facultyCtrl&&state){facultyCtrl=createFacultyPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render});}if(!studentCtrl&&state){studentCtrl=createStudentPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render});}if(r==='INSTITUTION_ADMIN'&&adminCtrl){if(currentView==='Overview')body=adminCtrl.renderOverview();else if(currentView==='Principal Recruiter')body=adminCtrl.renderPrincipal();else if(currentView==='Scheme Creation')body=adminCtrl.renderSchemes();else if(currentView==='Department Creation')body=adminCtrl.renderDepartments();else if(currentView==='Academic Year'||currentView==='academic-year')body=adminCtrl.renderAcademicYear();else if(currentView==='Academic Setup')body=adminCtrl.renderAcademicSetup();else if(currentView==='Accounts')body=adminCtrl.renderAccounts();else if(currentView==='Audit')body=adminCtrl.renderAudit();else if(currentView==='Security')body=adminCtrl.renderSecurity();else body=adminCtrl.renderOverview();}else if(r==='PRINCIPAL'&&principalCtrl){if(currentView==='Overview')body=principalCtrl.renderOverview();else if(currentView==='Departments')body=principalCtrl.renderDepartments();else if(currentView==='HoD Recruitment & Assign'||currentView==='Staff')body=principalCtrl.renderHodRecruiter();else if(currentView==='Reports')body=principalCtrl.renderReports();else if(currentView==='Security')body=principalCtrl.renderSecurity();else body=principalCtrl.renderOverview();}else if(r==='DEPARTMENT_HEAD'&&hodCtrl){if(currentView==='Overview')body=hodCtrl.renderOverview();else if(currentView==='Staff Recruitment'||currentView==='Staff')body=hodCtrl.renderStaffRecruitment();else if(currentView==='Subjects Setup'||currentView==='Subject setup')body=hodCtrl.renderSubjectsSetup();else if(currentView==='Class Tutor Assignment'||currentView==='Tutor assignment')body=hodCtrl.renderClassTutors();else if(currentView==='Approvals')body=hodCtrl.renderApprovals();else if(currentView==='Progression')body=hodCtrl.renderProgression();else if(currentView==='My Teaching'||currentView==='My teaching')body=hodCtrl.renderMyTeaching();else if(currentView==='Reports')body=hodCtrl.renderReports();else if(currentView==='Security')body=hodCtrl.renderSecurity();else body=hodCtrl.renderOverview();}else if((r==='FACULTY'||r==='CLASS_TUTOR')&&facultyCtrl){if(currentView==='My Class'||['Admissions','Submissions','Progression','Activity Attendance'].includes(currentView))body=facultyCtrl.renderMyClass(currentView);else if(currentView==='Security')body=facultyCtrl.renderSecurity();else body=facultyCtrl.renderMyTeaching();}else if(r==='STUDENT'&&studentCtrl){if(currentView==='My Records')body=studentCtrl.renderRecords();else if(currentView==='Attendance')body=studentCtrl.renderAttendance();else if(currentView==='Profile')body=studentCtrl.renderProfile();else if(currentView==='Security')body=studentCtrl.renderSecurity();else body=studentCtrl.renderOverview();}else{if(currentView==='Security')body=securityView();else if(currentView==='Overview')body=overview(r);else if(r==='STUDENT'&&['My Records','Attendance','Profile'].includes(currentView))body=studentView(currentView);else body=overview(r);}shell(body)}
+function render(){const r=role();const isGenHod=r==='DEPARTMENT_HEAD'&&(state?.isGeneral||state?.department?.is_general===1||state?.department?.code==='EN'||state?.isGeneralHod);if(isGenHod&&['Subjects Setup','Subject setup','Class Tutor Assignment','Tutor assignment','Approvals','Progression'].includes(currentView)){currentView='Overview';history.replaceState({view:'Overview'},'',pathFor('Overview',r));}let body='';if(!adminCtrl&&state){adminCtrl=createAdminPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render,errorCard,loadingCard,ietIcon});}if(!principalCtrl&&state){principalCtrl=createPrincipalPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render,errorCard,loadingCard,ietIcon});}if(!hodCtrl&&state){hodCtrl=createHodPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render,errorCard,loadingCard,ietIcon});}if(!facultyCtrl&&state){facultyCtrl=createFacultyPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render,errorCard,loadingCard,ietIcon});}if(!studentCtrl&&state){studentCtrl=createStudentPortal({esc,badge,card,metric,header,empty,api,toast,pathFor,getState:()=>state,reloadState,goTo,render,errorCard,loadingCard,ietIcon});}if(r==='INSTITUTION_ADMIN'&&adminCtrl){if(currentView==='Overview')body=adminCtrl.renderOverview();else if(currentView==='Principal Recruiter')body=adminCtrl.renderPrincipal();else if(currentView==='Scheme Creation')body=adminCtrl.renderSchemes();else if(currentView==='Department Creation')body=adminCtrl.renderDepartments();else if(currentView==='Academic Year'||currentView==='academic-year')body=adminCtrl.renderAcademicYear();else if(currentView==='Academic Setup')body=adminCtrl.renderAcademicSetup();else if(currentView==='Accounts')body=adminCtrl.renderAccounts();else if(currentView==='Audit')body=adminCtrl.renderAudit();else if(currentView==='Print Templates'||currentView==='print-templates')body=adminCtrl.renderPrintTemplates();else if(currentView==='Security')body=adminCtrl.renderSecurity();else body=adminCtrl.renderOverview();}else if(r==='PRINCIPAL'&&principalCtrl){if(currentView==='Overview')body=principalCtrl.renderOverview();else if(currentView==='Departments')body=principalCtrl.renderDepartments();else if(currentView==='HoD Recruitment & Assign'||currentView==='Staff')body=principalCtrl.renderHodRecruiter();else if(currentView==='Reports')body=principalCtrl.renderReports();else if(currentView==='Security')body=principalCtrl.renderSecurity();else body=principalCtrl.renderOverview();}else if(r==='DEPARTMENT_HEAD'&&hodCtrl){if(currentView==='Overview')body=hodCtrl.renderOverview();else if(currentView==='Staff Recruitment'||currentView==='Staff')body=hodCtrl.renderStaffRecruitment();else if(currentView==='Subjects Setup'||currentView==='Subject setup')body=hodCtrl.renderSubjectsSetup();else if(currentView==='Class Tutor Assignment'||currentView==='Tutor assignment')body=hodCtrl.renderClassTutors();else if(currentView==='Approvals')body=hodCtrl.renderApprovals();else if(currentView==='Progression')body=hodCtrl.renderProgression();else if(currentView==='My Teaching'||currentView==='My teaching')body=hodCtrl.renderMyTeaching();else if(currentView==='Reports')body=hodCtrl.renderReports();else if(currentView==='Security')body=hodCtrl.renderSecurity();else body=hodCtrl.renderOverview();}else if((r==='FACULTY'||r==='CLASS_TUTOR')&&facultyCtrl){if(currentView==='My Class'||['Admissions','Submissions','Progression','Activity Attendance'].includes(currentView))body=facultyCtrl.renderMyClass(currentView);else if(currentView==='Security')body=facultyCtrl.renderSecurity();else body=facultyCtrl.renderMyTeaching();}else if(r==='STUDENT'&&studentCtrl){if(currentView==='My Records')body=studentCtrl.renderRecords();else if(currentView==='Attendance')body=studentCtrl.renderAttendance();else if(currentView==='Profile')body=studentCtrl.renderProfile();else if(currentView==='Security')body=studentCtrl.renderSecurity();else body=studentCtrl.renderOverview();}else{if(currentView==='Security')body=securityView();else if(currentView==='Overview')body=overview(r);else if(r==='STUDENT'&&['My Records','Attendance','Profile'].includes(currentView))body=studentView(currentView);else body=overview(r);}shell(body)}
 function overview(r){let cards=`<div class="kpi-grid span-12">${metric('Students',state.stats.students||0)}${metric('Departments',state.stats.departments||0)}${metric('Pending records',state.stats.pending||0)}${metric('Role',roleNames[r])}</div>`;let intro=card('Your workspace',`<p class="sub">Signed in as <strong>${esc(state.user.name)}</strong>.</p><p>Role-scoped access is applied by the server to each action and record. Use the navigation to continue your academic workflow.</p><div class="actions"><span class="badge ok">Secure session</span><span class="badge">${esc(roleNames[r])}</span></div>`,'span-8');let alerts=card('Recent notifications',state.notifications?.length?state.notifications.slice(0,5).map(n=>`<div class="row"><div class="row-main"><strong>${esc(n.title)}</strong><small>${esc(n.body)}</small></div>${badge(n.read_at?'READ':'NEW')}</div>`).join(''):empty('No notifications yet.'),'span-4');return header('Good day, '+esc(state.user.name.split(' ')[0]),'Your academic operations, in one place.')+`<div class="grid">${cards}${intro}${alerts}</div>`}
 function securityView(){return header('Account security','Change your password using your current password. Your other active sessions will be signed out.')+`<div class="grid">${card('Change password',`<form class="form" data-action="password"><div class="field"><label>Current password</label><input name="currentPassword" type="password" autocomplete="current-password" required></div><div class="field"><label>New password</label><input name="newPassword" type="password" autocomplete="new-password" minlength="12" maxlength="200" required><small class="helper">Use at least 12 characters.</small></div><div class="field"><label>Confirm new password</label><input name="confirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="200" required></div><button class="btn">Update password</button></form>`,'span-6')}</div>`}
 function academicSetupView(){const draftSemesters=(state.semesters||[]).filter(s=>s.version_status==='DRAFT'),publishedSemesters=(state.semesters||[]).filter(s=>s.version_status==='PUBLISHED'),draftSubjects=(state.adminSchemeSubjects||[]).filter(s=>s.version_status==='DRAFT');return header('Academic structure','Configure programmes, versioned schemes, subjects, assessment components, academic years, intakes, and class groups. Published scheme versions are immutable.')+`<div class="grid">${card('Create programme',`<form class="form" data-action="program"><div class="field"><label>Owning department</label><select name="departmentId" required>${(state.departments||[]).filter(d=>d.status==='ACTIVE').map(d=>`<option value="${d.id}">${esc(d.code)} · ${esc(d.name)}</option>`).join('')}</select></div><div class="field"><label>Programme code</label><input name="code" required maxlength="24"></div><div class="field"><label>Programme name</label><input name="name" required minlength="4"></div><div class="field"><label>Credential</label><input name="credential" required value="B.Tech"></div><div class="field"><label>Semester count</label><input name="durationSemesters" type="number" min="2" max="16" step="2" value="8" required></div><button class="btn">Create programme</button></form>`,'span-4')}${card('Create scheme',`<form class="form" data-action="scheme"><div class="field"><label>Programme</label><select name="programId" required>${(state.programs||[]).map(p=>`<option value="${p.id}">${esc(p.code)} · ${esc(p.name)}</option>`).join('')}</select></div><div class="field"><label>Scheme code</label><input name="code" required maxlength="24"></div><div class="field"><label>Scheme name</label><input name="name" required minlength="3"></div><button class="btn">Create scheme</button></form>`,'span-4')}${card('Create draft version',`<form class="form" data-action="schemeVersion"><div class="field"><label>Scheme</label><select name="schemeId" required>${(state.schemes||[]).map(x=>`<option value="${x.id}">${esc(x.program_code)} · ${esc(x.code)}</option>`).join('')}</select></div><div class="field"><label>Version code</label><input name="versionCode" required value="1.0" maxlength="20"></div><p class="helper">Semester rows are generated from the programme length.</p><button class="btn">Create draft</button></form>`,'span-4')}${card('Map subject to draft semester',`<form class="form" data-action="schemeSubject"><div class="field"><label>Draft semester</label><select name="semesterId" required>${draftSemesters.map(s=>`<option value="${s.id}">${esc(s.program_code)} · ${esc(s.scheme_code)} v${esc(s.version_code)} · S${s.semester_no}</option>`).join('')}</select></div><div class="field"><label>Active subject</label><select name="subjectId" required>${(state.subjects||[]).filter(s=>s.status==='ACTIVE').map(s=>`<option value="${s.id}">${esc(s.code)} · ${esc(s.title)}</option>`).join('')}</select></div><button class="btn" ${draftSemesters.length?'':'disabled'}>Add subject</button>${draftSemesters.length?'':'<p class="helper">Create a draft version first.</p>'}</form>`,'span-4')}${card('Add assessment component',`<form class="form" data-action="component"><div class="field"><label>Draft scheme subject</label><select name="schemeSubjectId" required>${draftSubjects.map(s=>`<option value="${s.id}">${esc(s.scheme_code)} v${esc(s.version_code)} · S${s.semester_no} · ${esc(s.subject_code)}</option>`).join('')}</select></div><div class="field"><label>Component code</label><input name="code" required maxlength="24"></div><div class="field"><label>Component name</label><input name="name" required minlength="2"></div><div class="field"><label>Kind</label><select name="kind"><option value="ASSIGNMENT">Assignment</option><option value="SERIES_EXAM">Series exam</option><option value="OTHER">Other</option></select></div><div class="field"><label>Maximum score</label><input name="maxScore" type="number" min="0.01" step="0.01" required></div><div class="field"><label>Weight (0–1)</label><input name="weight" type="number" min="0" max="1" step="0.01" value="1" required></div><div class="field"><label>Order</label><input name="sortOrder" type="number" min="1" max="50" value="1" required></div><button class="btn" ${draftSubjects.length?'':'disabled'}>Add component</button></form>`,'span-4')}${card('Scheme subject readiness',(state.adminSchemeSubjects||[]).map(s=>`<div class="row"><div class="row-main"><strong>${esc(s.scheme_code)} v${esc(s.version_code)} · S${s.semester_no} · ${esc(s.subject_code)}</strong><small>${esc(s.subject_title)} · ${s.component_count} assessment components</small></div>${badge(s.version_status)}</div>`).join('')||empty('No scheme subjects configured.'),'span-4')}${card('Scheme version publication',(state.schemeVersions||[]).map(v=>`<div class="row"><div class="row-main"><strong>${esc(v.program_code)} · ${esc(v.scheme_code)} v${esc(v.version_code)}</strong><small>${esc(v.status)}</small></div>${badge(v.status)}${v.status==='DRAFT'?`<button class="btn small" data-publish-scheme="${v.id}">Validate and publish</button>`:''}</div>`).join('')||empty('No schemes configured.'),'span-8')}${card('Create academic year',`<form class="form" data-action="academicYear"><div class="field"><label>Code</label><input name="code" required placeholder="2027-28"></div><div class="field"><label>Starts on</label><input name="startsOn" type="date" required></div><div class="field"><label>Ends on</label><input name="endsOn" type="date" required></div><button class="btn">Add academic year</button></form><div class="list">${(state.academicYears||[]).map(y=>`<div class="row"><div class="row-main"><strong>${esc(y.code)}</strong><small>${esc(y.starts_on)} – ${esc(y.ends_on)}</small></div>${badge(y.status)}</div>`).join('')||empty('No academic years.')}</div>`,'span-4')}${card('Admission categories',`<form class="form" data-action="admissionCategory"><div class="field"><label>Category code</label><input name="code" required maxlength="20"></div><div class="field"><label>Category name</label><input name="name" required minlength="3"></div><button class="btn">Add category</button></form><div class="list">${(state.admissionCategories||[]).map(c=>`<div class="row"><div class="row-main"><strong>${esc(c.code)}</strong><small>${esc(c.name)}</small></div>${badge(c.status)}</div>`).join('')||empty('No admission categories.')}</div>`,'span-4')}${card('Create intake',`<form class="form" data-action="intake"><div class="field"><label>Programme</label><select name="programId" required>${(state.programs||[]).map(p=>`<option value="${p.id}">${esc(p.code)}</option>`).join('')}</select></div><div class="field"><label>Published scheme version</label><select name="schemeVersionId" required>${(state.schemeVersions||[]).filter(v=>v.status==='PUBLISHED').map(v=>`<option value="${v.id}">${esc(v.program_code)} · ${esc(v.scheme_code)} v${esc(v.version_code)}</option>`).join('')}</select></div><div class="field"><label>Admission category</label><select name="categoryId" required>${(state.admissionCategories||[]).filter(c=>c.status==='ACTIVE').map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div><div class="field"><label>Academic year</label><select name="academicYearId" required>${(state.academicYears||[]).filter(y=>y.status==='ACTIVE').map(y=>`<option value="${y.id}">${esc(y.code)}</option>`).join('')}</select></div><div class="field"><label>Intake code</label><input name="code" required maxlength="30"></div><label class="helper"><input name="admissionOpen" type="checkbox" checked> Open admissions now</label><button class="btn">Create intake</button></form>`,'span-4')}${card('Intakes and admission windows',(state.intakes||[]).map(i=>`<div class="row"><div class="row-main"><strong>${esc(i.code)} · ${esc(i.program_code)}</strong><small>${esc(i.category)} · ${esc(i.academic_year)} · v${esc(i.version_code)}</small></div>${badge(i.admission_open?'OPEN':'CLOSED')}<button class="btn secondary small" data-intake-open="${i.id}" data-open="${i.admission_open?'false':'true'}">${i.admission_open?'Close':'Open'} admissions</button></div>`).join('')||empty('No intakes configured.'),'span-12')}${card('Create class group',`<form class="form" data-action="classGroup"><div class="field"><label>Published semester</label><select name="semesterId" required>${publishedSemesters.map(s=>`<option value="${s.id}">${esc(s.program_code)} · ${esc(s.scheme_code)} v${esc(s.version_code)} · S${s.semester_no}</option>`).join('')}</select></div><div class="field"><label>Academic year</label><select name="academicYearId" required>${(state.academicYears||[]).filter(y=>y.status==='ACTIVE').map(y=>`<option value="${y.id}">${esc(y.code)}</option>`).join('')}</select></div><div class="field"><label>Section</label><input name="sectionCode" required maxlength="8" value="B"></div><div class="field"><label>Display name</label><input name="displayName" required minlength="3"></div><button class="btn" ${publishedSemesters.length?'':'disabled'}>Create class group</button></form>`,'span-4')}${card('Class groups',(state.adminClassGroups||[]).map(g=>`<div class="row"><div class="row-main"><strong>${esc(g.display_name)}</strong><small>${esc(g.program_code)} · S${g.semester_no} · ${esc(g.academic_year)} · ${g.student_count} students</small></div></div>`).join('')||empty('No class groups configured.'),'span-8')}</div>`}
@@ -101,5 +376,19 @@ document.addEventListener('click',e=>{
   }
 });
 window.matchMedia('(max-width:700px)').addEventListener?.('change',()=>setDrawer(false));
-if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'||location.hostname==='127.0.0.1'))navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(()=>{});
+if ('serviceWorker' in navigator) {
+  const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if (isLocal) {
+    navigator.serviceWorker.getRegistrations().then(registrations => {
+      for (const reg of registrations) reg.unregister().catch(() => {});
+    }).catch(() => {});
+    if ('caches' in window) {
+      caches.keys().then(names => {
+        for (const name of names) caches.delete(name).catch(() => {});
+      }).catch(() => {});
+    }
+  } else if (location.protocol === 'https:') {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  }
+}
 load();

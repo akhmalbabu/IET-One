@@ -1,5 +1,18 @@
 const fs = require('node:fs');
 const path = require('node:path');
+
+// Safely load .env if present
+try {
+  if (typeof process.loadEnvFile === 'function') {
+    const envPath = path.resolve(__dirname, '.env');
+    if (fs.existsSync(envPath)) {
+      process.loadEnvFile(envPath);
+    }
+  }
+} catch {
+  // Ignore
+}
+
 const { DatabaseSync } = require('node:sqlite');
 const { seed } = require('./seed');
 const { bootstrapProductionDb } = require('./bootstrap');
@@ -8,7 +21,7 @@ const { decryptField, hashLookup, encryptField } = require('./crypto-utils');
 const dbPath = path.resolve(process.env.DB_PATH || './data/iet-one.sqlite');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
-db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
 
 // Register native custom SQLite functions for seamless field decryption and blind indexing
 db.function('decrypt', (val) => decryptField(val));
@@ -75,11 +88,16 @@ upgradePlaintextData(db);
 
 const hasUsers = !!db.prepare('SELECT id FROM users LIMIT 1').get();
 if (!hasUsers) {
-  if (process.env.SEED_DEMO === 'true' && process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV === 'test' && process.env.SEED_DEMO === 'true') {
     seed(db);
   } else {
     bootstrapProductionDb(db);
   }
 }
 
-module.exports = { db, upgradePlaintextData };
+// Automatically and idempotently link all academic batches to active class groups and sync shared EN curriculum
+const { backfillAllAcademicBatches, ensureClassGroupForBatch, ensureDepartmentCurriculum, syncSharedEnCurriculum } = require('./batch-sync-utils');
+backfillAllAcademicBatches(db);
+syncSharedEnCurriculum(db);
+
+module.exports = { db, upgradePlaintextData, backfillAllAcademicBatches, ensureClassGroupForBatch, ensureDepartmentCurriculum, syncSharedEnCurriculum };

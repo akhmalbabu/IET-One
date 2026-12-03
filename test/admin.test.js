@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'iet-admin-test-'));
 const dbPath = path.join(tmp, 'admin_test.sqlite');
-const port = Number(34000 + Math.floor(Math.random() * 2000));
+const port = Number(31000 + Math.floor(Math.random() * 800));
 let child, base;
 const sessions = {};
 
@@ -78,7 +78,7 @@ after(() => {
 // -------------------------------------------------------------
 // SECTION 1: ROUTING & WEBSITE PAGES
 // -------------------------------------------------------------
-test('Admin Portal 9 sections support direct clean URLs and responsive assets', async () => {
+test('Admin Portal 10 sections support direct clean URLs and responsive assets', async () => {
   const adminRoutes = [
     '/portal/admin/overview',
     '/portal/admin/principal-recruiter',
@@ -88,6 +88,7 @@ test('Admin Portal 9 sections support direct clean URLs and responsive assets', 
     '/portal/admin/academic-setup',
     '/portal/admin/accounts',
     '/portal/admin/audit',
+    '/portal/admin/print-templates',
     '/portal/admin/security'
   ];
 
@@ -160,7 +161,11 @@ test('Principal Recruiter: active principal, history, recruit new, reset passwor
   });
   assert.equal(newPrincRes.status, 201, JSON.stringify(newPrincRes.data));
   assert.equal(newPrincRes.data.oneTime, true);
-  assert.ok(newPrincRes.data.temporaryPassword);
+  assert.equal(newPrincRes.data.temporaryPassword, 'password');
+
+  // Verify new Principal can sign in with default password
+  const newPrinCheck = await login('elizabeth_prin', 'password');
+  assert.equal(newPrinCheck.user.must_change_password, 1);
 
   // Verify new Principal is now active
   const checkActive = await request('/api/admin/principal/active', sessions.admin);
@@ -446,12 +451,14 @@ test('Academic Setup: Zero Duplication, dynamic EN prefix, Elective single-count
   assert.ok(curRes.data.subjects.length >= 6, 'Pre-seeded S1 subjects');
   assert.equal(curRes.data.totals.totalCredits, 18);
 
-  // 2. Linking restriction: Curriculum subjects can only be linked to Academic Branches, NEVER to General Dept
+  // 2. Linking restriction: Departmental core courses cannot be linked to General Department
+  const csCoreSub = (await request('/api/admin/subjects/search?q=CS24+302', sessions.admin)).data.subjects[0];
+  assert.ok(csCoreSub, 'Found CS core subject');
   const badLink = await request('/api/admin/curriculum/link', sessions.admin, 'POST', {
     schemeId: scheme2024.id,
     departmentId: genDept.id,
     semesterNo: 1,
-    subjectId: curRes.data.subjects[0].subject_id
+    subjectId: csCoreSub.id
   });
   assert.equal(badLink.status, 400);
 
@@ -566,7 +573,7 @@ test('Academic Setup: Zero Duplication, dynamic EN prefix, Elective single-count
   assert.equal(basketRes.status, 201);
   const basketId = basketRes.data.id;
 
-  // Map S4 Theory, S5 Theory, S6 Theory, S7 Project
+  // Map minor basket subjects
   assert.equal((await request(`/api/admin/curriculum/minor-baskets/${basketId}/subjects`, sessions.admin, 'POST', {
     slotKind: 'S4_THEORY',
     subjectId: optSub1.id
@@ -993,4 +1000,28 @@ test('Edit & Revoke Controls: Schemes, Departments, Batches, Subjects, Electives
   // Clean up test entities
   await request(`/api/admin/curriculum/elective-slots/${slotId}`, sessions.admin, 'DELETE');
   await request(`/api/admin/curriculum/minor-baskets/${basketId}`, sessions.admin, 'DELETE');
+});
+
+test('Optional Email: Admin account update clears email safely with null encrypted and blind hash', async () => {
+  const usersRes = await request('/api/admin/accounts', sessions.admin);
+  const staff = (usersRes.data.accounts || []).find(u => u.username === 'ks_principal' || u.username === 'ramesh_ec');
+  assert.ok(staff, 'Staff account must exist');
+
+  const clearEmailRes = await request(`/api/admin/users/${staff.id}`, sessions.admin, 'PUT', {
+    name: staff.display_name,
+    username: staff.username,
+    email: '',
+    role: staff.assigned_roles?.[0] || 'PRINCIPAL'
+  });
+  assert.equal(clearEmailRes.status, 200, JSON.stringify(clearEmailRes.data));
+
+  // Verify in SQLite that email is null in users and absent in user_identifiers
+  const { DatabaseSync } = require('node:sqlite');
+  const d = new DatabaseSync(dbPath);
+  const userRow = d.prepare("SELECT email_encrypted, email_hash FROM users WHERE id=?").get(staff.id);
+  assert.equal(userRow.email_encrypted, null);
+  assert.equal(userRow.email_hash, null);
+  const emailIdent = d.prepare("SELECT id FROM user_identifiers WHERE user_id=? AND kind='EMAIL'").get(staff.id);
+  assert.equal(emailIdent, undefined);
+  d.close();
 });

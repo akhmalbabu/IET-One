@@ -20,7 +20,7 @@ const {
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'iet-one-encryption-test-'));
 const dbPath = path.join(tmp, 'test.sqlite');
-const port = 34500 + Math.floor(Math.random() * 2000);
+const port = 37000 + Math.floor(Math.random() * 800);
 const TEST_SESSION_SECRET = 'test-session-secret-at-least-32-chars-long-security';
 process.env.SESSION_SECRET = TEST_SESSION_SECRET;
 process.env.DATA_ENCRYPTION_KEY = DEFAULT_DEV_KEY;

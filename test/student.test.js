@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'iet-one-student-test-'));
 const dbPath = path.join(tmp, 'test.sqlite');
-const port = Number(39000 + Math.floor(Math.random() * 2000));
+const port = Number(35000 + Math.floor(Math.random() * 800));
 let child, base;
 const sessions = {};
 
@@ -190,7 +190,8 @@ test('My Records returns 3 sub-tabs (assignments, series, internal) and supports
   assert.ok(dataS1.internals.length > 0, 'S1 must have internal mark summaries');
   const intSumm = dataS1.internals[0];
   assert.ok(typeof intSumm.weightedTotal === 'number');
-  assert.ok(intSumm.weightedTotal <= 100);
+  assert.equal(intSumm.internalMax, 50, 'Internal max marks should be 50');
+  assert.ok(intSumm.finalInternalMark <= 50, 'Final internal mark must be capped at 50');
 });
 
 // -------------------------------------------------------------
@@ -208,6 +209,16 @@ test('Attendance returns Day (6h ceiling), Month (bubble grid), and Sem (eligibi
   assert.ok(Array.isArray(d.day.sessions));
   assert.ok(d.day.dailyHours <= 6, 'Daily hours must not exceed 6-hour ceiling');
   assert.equal(d.day.dailyCeilingExceeded, false, 'Daily ceiling must not be exceeded');
+
+  // Exact 6-Period College Timetable Daily Grid
+  assert.ok(Array.isArray(d.day.periods), 'Day attendance must return 6-period daily grid');
+  assert.equal(d.day.periods.length, 6, 'Must return exactly 6 periods');
+  assert.equal(d.day.periods[0].label, '1st Hour');
+  assert.equal(d.day.periods[0].compactTime, '09:30–10:30');
+  assert.equal(d.day.periods[5].label, '6th Hour');
+  assert.equal(d.day.periods[5].compactTime, '03:30–04:30');
+  assert.ok(['PRESENT', 'ABSENT', 'NOT_CONDUCTED'].includes(d.day.periods[0].status));
+  assert.ok(['✓', '', '—'].includes(d.day.periods[0].displaySymbol));
 
   // Sub-tab 2: Month Attendance & 7-Column Bubble Calendar
   assert.ok(d.month, 'Month attendance object must exist');

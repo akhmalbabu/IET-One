@@ -28,6 +28,7 @@ export const pageSlugs = {
     "Academic Setup": "academic-setup",
     Accounts: "accounts",
     Audit: "audit",
+    "Print Templates": "print-templates",
     Security: "security",
   },
   PRINCIPAL: {

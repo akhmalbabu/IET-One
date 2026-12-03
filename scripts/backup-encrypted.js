@@ -10,7 +10,7 @@ if (!fs.existsSync(dbPath)) {
   process.exit(1);
 }
 
-const backupDir = path.resolve(process.env.BACKUP_DIR || path.join(__dirname, '../backups'));
+const backupDir = path.resolve(process.env.BACKUP_DIR || (process.env.BACKUP_TARGET_FILE ? path.dirname(process.env.BACKUP_TARGET_FILE) : path.join(__dirname, '../backups')));
 fs.mkdirSync(backupDir, { recursive: true });
 
 const now = new Date();

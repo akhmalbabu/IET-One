@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 
 const DEFAULT_DEV_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const DEFAULT_DEV_SECRET = 'iet-one-dev-session-secret-at-least-32-chars';
+const DEFAULT_ACCOUNT_PASSWORD = 'password';
 
 function validateEnvironment() {
   const isProd = process.env.NODE_ENV === 'production';
@@ -196,5 +197,6 @@ module.exports = {
   encryptBuffer,
   decryptBuffer,
   DEFAULT_DEV_KEY,
-  DEFAULT_DEV_SECRET
+  DEFAULT_DEV_SECRET,
+  DEFAULT_ACCOUNT_PASSWORD
 };

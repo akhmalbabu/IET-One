@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'iet-one-principal-test-'));
 const dbPath = path.join(tmp, 'test.sqlite');
-const port = Number(34000 + Math.floor(Math.random() * 2000));
+const port = Number(32000 + Math.floor(Math.random() * 800));
 let child, base;
 const sessions = {};
 
@@ -191,16 +191,16 @@ test('Section 3: Recruit New HOD Account and Reset Password', async () => {
     username: 'hod_ec_new',
     email: 'hod_ec@ietcalicut.edu',
     employeeNo: 'EMP-3001',
-    initialPassword: 'OneTimePass!888',
     notes: 'Syndicate recruit for Electronics Department'
   });
   assert.equal(recruitRes.status, 201, JSON.stringify(recruitRes.data));
   assert.equal(recruitRes.data.ok, true);
   assert.equal(recruitRes.data.username, 'hod_ec_new');
-  assert.equal(recruitRes.data.initialPassword, 'OneTimePass!888');
+  assert.equal(recruitRes.data.initialPassword, 'password');
+  assert.equal(recruitRes.data.temporaryPassword, 'password');
 
-  // Verify new HOD user can sign in and has must_change_password flag
-  const newHodSession = await login('hod_ec_new', 'OneTimePass!888');
+  // Verify new HOD user can sign in with default password and has must_change_password flag
+  const newHodSession = await login('hod_ec_new', 'password');
   assert.ok(newHodSession.user.roles.some(r => r.role_code === 'DEPARTMENT_HEAD'));
 
   // Reset HOD Password
@@ -312,4 +312,138 @@ test('Clean direct URLs for Principal Portal', async () => {
     const html = await res.text();
     assert.ok(html.includes('/app.js') && html.includes('/styles.css'), `Path ${p} must include app scripts and styles`);
   }
+});
+
+test('Principal Controls: Full Edit HoD Profile with AES-256-GCM encryption and blind index', async () => {
+  // Get CS Department HoD (Dr Anand Nair)
+  const depts = (await request('/api/principal/departments', sessions.principal)).data.departments;
+  const csDept = depts.find(d => d.code === 'CS');
+  assert.ok(csDept && csDept.hod_staff_id, 'CS department should have an active HoD');
+
+  const updateRes = await request(`/api/principal/hods/${csDept.hod_staff_id}`, sessions.principal, 'PUT', {
+    legalName: 'Dr Anand K. Nair',
+    username: 'hod_cs_updated',
+    email: 'anand.nair.updated@ietcalicut.edu'
+  });
+  assert.equal(updateRes.status, 200, JSON.stringify(updateRes.data));
+  assert.equal(updateRes.data.legalName, 'Dr Anand K. Nair');
+  assert.equal(updateRes.data.username, 'hod_cs_updated');
+
+  // Verify in SQLite database that email is encrypted with AES-256-GCM and blind_hash is indexed
+  const { DatabaseSync } = require('node:sqlite');
+  const d = new DatabaseSync(dbPath);
+  const userRow = d.prepare("SELECT u.email_encrypted, u.email_hash FROM users u JOIN user_identifiers ui ON ui.user_id=u.id WHERE ui.kind='USERNAME' AND ui.value_normalized='hod_cs_updated'").get();
+  assert.ok(userRow, 'User with updated username must exist');
+  assert.ok(userRow.email_encrypted, 'email_encrypted must not be null');
+  assert.ok(userRow.email_encrypted.includes(':'), 'email_encrypted must be in iv:authTag:ciphertext format');
+  assert.ok(userRow.email_hash, 'email_hash blind index must be set');
+  assert.notEqual(userRow.email_encrypted, 'anand.nair.updated@ietcalicut.edu', 'Plaintext email must never be stored');
+  d.close();
+
+  // Test duplicate username rejection
+  const dupUserRes = await request(`/api/principal/hods/${csDept.hod_staff_id}`, sessions.principal, 'PUT', {
+    legalName: 'Dr Anand K. Nair',
+    username: 'principal', // existing user
+    email: 'test@ietcalicut.edu'
+  });
+  assert.equal(dupUserRes.status, 409, 'Duplicate username must be rejected with 409');
+});
+
+test('Principal Controls: Manual Custom Password Setting for HoD and immediate Login verification', async () => {
+  const depts = (await request('/api/principal/departments', sessions.principal)).data.departments;
+  const csDept = depts.find(d => d.code === 'CS');
+  assert.ok(csDept && csDept.hod_staff_id);
+
+  const customPassword = 'HoD#CustomPass2026!';
+  const resetRes = await request(`/api/principal/hods/${csDept.hod_staff_id}/reset-password`, sessions.principal, 'POST', {
+    password: customPassword,
+    mustChangePassword: true
+  });
+  assert.equal(resetRes.status, 200, JSON.stringify(resetRes.data));
+  assert.equal(resetRes.data.password, customPassword);
+  assert.equal(resetRes.data.mustChangePassword, true);
+
+  // Authenticate as the HoD with the newly set custom password
+  const hodSession = await login('hod_cs_updated', customPassword);
+  assert.ok(hodSession.cookie, 'HoD must be able to log in with the new custom password');
+  assert.equal(hodSession.user.must_change_password, 1, 'must_change_password flag must be set');
+});
+
+test('Principal Controls: Revoke / Relieve HoD, verify department slot becomes vacant', async () => {
+  const depts = (await request('/api/principal/departments', sessions.principal)).data.departments;
+  const csDept = depts.find(d => d.code === 'CS');
+  assert.ok(csDept && csDept.hod_staff_id);
+
+  const relieveRes = await request(`/api/principal/departments/${csDept.id}/relieve-hod`, sessions.principal, 'POST', {
+    action: 'DEMOTE_TO_FACULTY'
+  });
+  assert.equal(relieveRes.status, 200, JSON.stringify(relieveRes.data));
+  assert.equal(relieveRes.data.vacant, true);
+
+  // Verify vacancy in departments directory
+  const updatedDepts = (await request('/api/principal/departments', sessions.principal)).data.departments;
+  const updatedCs = updatedDepts.find(d => d.code === 'CS');
+  assert.equal(updatedCs.is_vacant, 1, 'CS Department HoD slot must be flagged vacant');
+  assert.equal(updatedCs.hod_name, null, 'HoD name must be null');
+});
+
+test('Optional Email: Recruiting multiple HoDs with blank/omitted email succeeds with zero collision', async () => {
+  // 1. Invalid non-empty email format is rejected with 400
+  const invalidRes = await request('/api/principal/hods/recruit', sessions.principal, 'POST', {
+    departmentId: 1,
+    name: 'Dr Invalid Email',
+    username: 'hod_invalid_test',
+    email: 'not-an-email-format',
+    employeeNo: 'EMP-9001'
+  });
+  assert.equal(invalidRes.status, 400, 'Invalid email format must return 400');
+
+  // 2. Account 1 with blank email succeeds
+  const blank1 = await request('/api/principal/hods/recruit', sessions.principal, 'POST', {
+    departmentId: 1,
+    name: 'Dr Blank One',
+    username: 'hod_blank_1',
+    email: '',
+    employeeNo: 'EMP-9002'
+  });
+  assert.equal(blank1.status, 201, JSON.stringify(blank1.data));
+  assert.equal(blank1.data.temporaryPassword, 'password');
+
+  // 3. Account 2 with omitted email succeeds without UNIQUE collision
+  const blank2 = await request('/api/principal/hods/recruit', sessions.principal, 'POST', {
+    departmentId: 2,
+    name: 'Dr Blank Two',
+    username: 'hod_blank_2',
+    employeeNo: 'EMP-9003'
+  });
+  assert.equal(blank2.status, 201, JSON.stringify(blank2.data));
+  assert.equal(blank2.data.temporaryPassword, 'password');
+
+  // 4. Account with valid @uoc.ac.in email succeeds
+  const uocEmailRes = await request('/api/principal/hods/recruit', sessions.principal, 'POST', {
+    departmentId: 1,
+    name: 'Dr Uoc Head',
+    username: 'hod_uoc_head',
+    email: 'iethod@uoc.ac.in',
+    employeeNo: 'EMP-9004'
+  });
+  assert.equal(uocEmailRes.status, 201, JSON.stringify(uocEmailRes.data));
+  assert.equal(uocEmailRes.data.temporaryPassword, 'password');
+
+  // 5. Verify in SQLite that blank/omitted users have null email and no EMAIL kind rows in user_identifiers
+  const { DatabaseSync } = require('node:sqlite');
+  const d = new DatabaseSync(dbPath);
+  const rows = d.prepare("SELECT u.id, u.email_encrypted, u.email_hash FROM users u JOIN user_identifiers ui ON ui.user_id=u.id WHERE ui.value_normalized IN ('hod_blank_1', 'hod_blank_2')").all();
+  assert.equal(rows.length, 2);
+  for (const r of rows) {
+    assert.equal(r.email_encrypted, null, 'email_encrypted must be null');
+    assert.equal(r.email_hash, null, 'email_hash must be null');
+  }
+  const emailIdentifiers = d.prepare("SELECT * FROM user_identifiers WHERE user_id IN (?, ?) AND kind='EMAIL'").all(rows[0].id, rows[1].id);
+  assert.equal(emailIdentifiers.length, 0, 'No user_identifiers rows for EMAIL should exist for blank email users');
+
+  // 6. User with null email logs in cleanly via username using default password
+  const s1 = await login('hod_blank_1', 'password');
+  assert.ok(s1.cookie, 'User with null email logs in cleanly');
+  d.close();
 });

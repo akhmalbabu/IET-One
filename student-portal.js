@@ -1,6 +1,7 @@
 // IET One — Student Portal REST API & Business Logic Layer
 // Strictly View-Only institutional records with Pastel-Gradient Bento architecture
 // Enforces zero-write boundaries on academic records, provisional vs final transparency, and attendance separation.
+const { COLLEGE_PERIODS } = require('./timetable-constants');
 
 module.exports = function attachStudentPortal(app, ctx) {
   const { db, q, all, run, tx, audit, notify, err, safeInt, auth, csrf, requireRole, passwordHash, now, crypto } = ctx;
@@ -9,6 +10,8 @@ module.exports = function attachStudentPortal(app, ctx) {
   function getStudent(userId) {
     const student = q(`
       SELECT sp.id as student_id, sp.user_id, sp.register_number, sp.legal_name, sp.preferred_name, sp.status,
+             sp.cohort_id, sp.entry_type, sp.academic_status, sp.admission_cohort_year,
+             ac2.cohort_code, ac2.label as cohort_label, ac2.expected_graduation_year, ac2.status as cohort_status,
              p.id as program_id, p.code as program_code, p.name as program_name,
              d.id as department_id, d.name as department_name, d.code as department_code,
              sc.id as scheme_id, sc.code as scheme_code, sc.name as scheme_name,
@@ -23,14 +26,23 @@ module.exports = function attachStudentPortal(app, ctx) {
              tutor_sp.legal_name as tutor_name, tutor_sp.employee_no as tutor_employee_no,
              (SELECT decrypt(value_normalized) FROM user_identifiers WHERE user_id=sp.user_id AND kind='EMAIL' LIMIT 1) as email
       FROM student_profiles sp
-      JOIN student_program_enrollments spe ON spe.student_id=sp.id AND spe.status='ACTIVE'
+      JOIN student_program_enrollments spe ON spe.id = (
+        SELECT id FROM student_program_enrollments
+        WHERE student_id=sp.id
+        ORDER BY CASE WHEN status='ACTIVE' THEN 0 ELSE 1 END, id DESC LIMIT 1
+      )
       JOIN programs p ON p.id=spe.program_id
       JOIN departments d ON d.id=p.department_id
       JOIN scheme_versions sv ON sv.id=spe.scheme_version_id
       JOIN schemes sc ON sc.id=sv.scheme_id
       JOIN intakes i ON i.id=spe.intake_id
       LEFT JOIN admission_categories ac ON ac.id=i.category_id
-      LEFT JOIN semester_enrollments se ON se.program_enrollment_id=spe.id AND se.status='ACTIVE'
+      LEFT JOIN admission_cohorts ac2 ON ac2.id=sp.cohort_id
+      LEFT JOIN semester_enrollments se ON se.id = (
+        SELECT id FROM semester_enrollments
+        WHERE program_enrollment_id=spe.id
+        ORDER BY CASE WHEN status='ACTIVE' THEN 0 ELSE 1 END, id DESC LIMIT 1
+      )
       LEFT JOIN semesters sem ON sem.id=se.semester_id
       LEFT JOIN class_groups cg ON cg.id=se.class_group_id
       LEFT JOIN academic_years ay ON ay.id=cg.academic_year_id
@@ -68,7 +80,7 @@ module.exports = function attachStudentPortal(app, ctx) {
   function computeAttendanceKpis(studentId, classGroupId, semesterId) {
     // 1. Regular class sessions
     let sqlSessions = `
-      SELECT ats.duration_minutes, ae.status, rb.status as batch_status
+      SELECT ats.duration_minutes, ats.start_period, ats.end_period, ae.status, ae.attended_hours, ae.period_mask, rb.status as batch_status
       FROM attendance_entries ae
       JOIN attendance_sessions ats ON ats.id=ae.session_id
       JOIN record_batches rb ON rb.id=ats.record_batch_id
@@ -92,12 +104,16 @@ module.exports = function attachStudentPortal(app, ctx) {
     let regularAbsentMinutes = 0;
 
     for (const s of sessions) {
-      regularConductedMinutes += Number(s.duration_minutes || 60);
-      if (['PRESENT', 'LATE'].includes(s.status)) {
-        regularAttendedMinutes += Number(s.duration_minutes || 60);
-      } else if (s.status === 'ABSENT') {
-        regularAbsentMinutes += Number(s.duration_minutes || 60);
-      }
+      const sessionHours = (s.start_period && s.end_period) ? (s.end_period - s.start_period + 1) : Math.max(1, Math.round((s.duration_minutes || 60) / 60));
+      const conductedMin = sessionHours * 60;
+      regularConductedMinutes += conductedMin;
+
+      const attendedHours = (s.attended_hours !== null && s.attended_hours !== undefined)
+        ? Number(s.attended_hours)
+        : (['PRESENT', 'LATE'].includes(s.status) ? sessionHours : 0);
+      const attendedMin = attendedHours * 60;
+      regularAttendedMinutes += attendedMin;
+      regularAbsentMinutes += (conductedMin - attendedMin);
     }
 
     const regularConductedHours = Math.round((regularConductedMinutes / 60) * 10) / 10;
@@ -162,8 +178,14 @@ module.exports = function attachStudentPortal(app, ctx) {
     const semId = semesterId || student.semester_id;
     if (!semId) return { subjects: [], overallInternalAverage: 0, isAllApproved: false };
 
-    // Find class_group_id and enrollment_id for this specific semester
-    const semEnrollment = q('SELECT id, class_group_id FROM semester_enrollments WHERE program_enrollment_id=? AND semester_id=? LIMIT 1', student.program_enrollment_id, semId);
+    // Find class_group_id and enrollment_id across all student program enrollments (supports historical archived & cross-scheme records)
+    const semEnrollment = q(`
+      SELECT se.id, se.class_group_id
+      FROM semester_enrollments se
+      JOIN student_program_enrollments spe ON spe.id=se.program_enrollment_id
+      WHERE spe.student_id=? AND se.semester_id=?
+      ORDER BY se.id DESC LIMIT 1
+    `, student.student_id, semId);
     const targetClassGroupId = semEnrollment?.class_group_id || student.class_group_id;
     const targetEnrollmentId = semEnrollment?.id || student.enrollment_id;
 
@@ -171,9 +193,11 @@ module.exports = function attachStudentPortal(app, ctx) {
     const offerings = all(`
       SELECT so.id as offering_id, so.class_group_id, s.id as subject_id, s.code as subject_code,
              s.title as subject_title, s.internal_max_marks, s.end_sem_max_marks, s.credits,
-             s.category, s.syllabus_kind, s.syllabus_json,
+             s.category, s.lecture_hours, s.tutorial_hours, s.practical_hours, s.syllabus_kind, s.syllabus_json,
              d.code as handling_dept_code, d.name as handling_dept_name,
+             so.servicing_department_id,
              st.legal_name as faculty_name,
+             fac_dept.code as faculty_dept_code,
              (SELECT status FROM record_batches rb WHERE rb.subject_offering_id=so.id AND rb.record_kind='MARKS' ORDER BY rb.revision_no DESC, rb.id DESC LIMIT 1) as marks_batch_status,
              (SELECT id FROM record_batches rb WHERE rb.subject_offering_id=so.id AND rb.record_kind='MARKS' ORDER BY rb.revision_no DESC, rb.id DESC LIMIT 1) as marks_batch_id,
              (SELECT status FROM record_batches rb WHERE rb.subject_offering_id=so.id AND rb.record_kind='ATTENDANCE' ORDER BY rb.revision_no DESC, rb.id DESC LIMIT 1) as att_batch_status
@@ -183,6 +207,8 @@ module.exports = function attachStudentPortal(app, ctx) {
       JOIN departments d ON d.id=s.owning_department_id
       LEFT JOIN faculty_assignments fa ON fa.subject_offering_id=so.id AND fa.ends_on IS NULL AND fa.is_lead=1
       LEFT JOIN staff_profiles st ON st.id=fa.staff_id
+      LEFT JOIN staff_department_memberships sdm ON sdm.staff_id=st.id AND sdm.status='ACTIVE'
+      LEFT JOIN departments fac_dept ON fac_dept.id=sdm.department_id
       WHERE so.class_group_id=? AND so.semester_id=? AND so.status='ACTIVE'
       ORDER BY s.code
     `, targetClassGroupId, semId);
@@ -195,6 +221,10 @@ module.exports = function attachStudentPortal(app, ctx) {
     const subjectsList = offerings.map(o => {
       const isApproved = o.marks_batch_status === 'APPROVED' && o.att_batch_status === 'APPROVED';
       if (!isApproved) allApproved = false;
+
+      let isLab = (o.category === 'LAB') ||
+                  (Number(o.practical_hours || 0) > 0 && Number(o.lecture_hours || 0) === 0) ||
+                  /\b(lab|laboratory|practical|workshop)\b/i.test(o.subject_title || '');
 
       const components = all(`
         SELECT id, code, name, kind, max_score, weight
@@ -209,34 +239,76 @@ module.exports = function attachStudentPortal(app, ctx) {
         WHERE record_batch_id=? AND semester_enrollment_id=?
       `, o.marks_batch_id, enrollmentId) : [];
 
-      let assignEarned = 0;
-      let assignMax = 0;
-      let seriesEarned = 0;
-      let seriesMax = 0;
-      let otherEarned = 0;
-      let otherMax = 0;
-      let weightedEarned = 0;
-      const totalWeight = components.reduce((acc, c) => acc + Number(c.weight || 0), 0);
-      const internalMax = o.internal_max_marks || 50;
+      // Check student_internal_marks table
+      const sim = q(`
+        SELECT * FROM student_internal_marks
+        WHERE (record_batch_id=? OR subject_offering_id=?) AND semester_enrollment_id=?
+        ORDER BY id DESC LIMIT 1
+      `, o.marks_batch_id || 0, o.offering_id, enrollmentId);
 
-      for (const c of components) {
-        const entry = markEntries.find(m => m.assessment_component_id === c.id);
-        const score = entry ? Number(entry.score) : 0;
-        if (c.kind === 'ASSIGNMENT') {
-          assignEarned += score;
-          assignMax += c.max_score;
-        } else if (c.kind === 'SERIES_EXAM') {
-          seriesEarned += score;
-          seriesMax += c.max_score;
+      const internalMax = 50;
+      let finalInternalMark = 0;
+      let theoryBreakdown = null;
+      let labBreakdown = null;
+
+      if (sim) {
+        if (sim.is_lab === 1) isLab = true;
+        if (isLab) {
+          finalInternalMark = Number(sim.total_internal) || 0;
+          labBreakdown = {
+            practicalRecordViva: sim.lab_practical_record_viva,
+            internalExam: sim.lab_internal_exam,
+            regularityMark: sim.lab_regularity,
+            remarks: sim.lab_remarks || '',
+            total: finalInternalMark
+          };
         } else {
-          otherEarned += score;
-          otherMax += c.max_score;
+          finalInternalMark = Number(sim.total_internal) || 0;
+          const sArr = [sim.series_1, sim.series_2, sim.series_3].map(v => Number(v) || 0).sort((a, b) => b - a);
+          theoryBreakdown = {
+            assignment1: sim.assignment_1,
+            assignment2: sim.assignment_2,
+            finalAssignment: sim.final_assignment,
+            series1: sim.series_1,
+            series2: sim.series_2,
+            series3: sim.series_3,
+            bestSeries: [sArr[0], sArr[1]],
+            finalSeries: sim.final_series,
+            regularityMark: sim.regularity_mark,
+            total: finalInternalMark
+          };
         }
-        weightedEarned += (score / c.max_score) * c.weight;
+      } else {
+        // Fallback calculation from markEntries
+        let assignEarned = 0;
+        let assignMax = 0;
+        let seriesEarned = 0;
+        let seriesMax = 0;
+        let otherEarned = 0;
+        let otherMax = 0;
+        let weightedEarned = 0;
+        const totalWeight = components.reduce((acc, c) => acc + Number(c.weight || 0), 0);
+
+        for (const c of components) {
+          const entry = markEntries.find(m => m.assessment_component_id === c.id);
+          const score = entry ? Number(entry.score) : 0;
+          if (c.kind === 'ASSIGNMENT') {
+            assignEarned += score;
+            assignMax += c.max_score;
+          } else if (c.kind === 'SERIES_EXAM') {
+            seriesEarned += score;
+            seriesMax += c.max_score;
+          } else {
+            otherEarned += score;
+            otherMax += c.max_score;
+          }
+          weightedEarned += (score / c.max_score) * c.weight;
+        }
+
+        const calculated = totalWeight > 0 ? (weightedEarned / totalWeight) * internalMax : (assignEarned + seriesEarned);
+        finalInternalMark = Math.min(internalMax, Math.round(calculated * 10) / 10);
       }
 
-      const calculated = totalWeight > 0 ? (weightedEarned / totalWeight) * internalMax : (assignEarned + seriesEarned);
-      const finalInternalMark = Math.min(internalMax, Math.round(calculated * 10) / 10);
       const progressPercent = internalMax > 0 ? Math.round((finalInternalMark / internalMax) * 100) : 0;
 
       totalInternalMax += internalMax;
@@ -256,9 +328,12 @@ module.exports = function attachStudentPortal(app, ctx) {
         subjectTitle: o.subject_title,
         handlingDeptCode: o.handling_dept_code,
         handlingDeptName: o.handling_dept_name,
-        facultyName: o.faculty_name || 'Faculty Assigned',
+        facultyName: o.faculty_name ? ((o.servicing_department_id && o.faculty_dept_code && o.faculty_dept_code !== 'EN') ? `${o.faculty_name} (${o.faculty_dept_code})` : o.faculty_name) : 'Faculty Assigned',
         credits: o.credits,
-        category: o.category || 'THEORY',
+        category: isLab ? 'LAB' : (o.category || 'THEORY'),
+        isLab,
+        theoryBreakdown,
+        labBreakdown,
         internalMax,
         endSemMax: o.end_sem_max_marks || 100,
         finalInternalMark,
@@ -436,7 +511,89 @@ module.exports = function attachStudentPortal(app, ctx) {
     const attendedCount = calendarDays.filter(d => d.status === 'PRESENT').length;
     const absentCount = calendarDays.filter(d => d.status === 'ABSENT').length;
 
+    // Minor Programme check (100% separate from regular coursework)
+    const minorEnr = q(`
+      SELECT me.id as enrollment_id, me.track_id, me.current_minor_semester, me.status, me.stopped_at_semester,
+             mt.track_code, mt.title as track_title, mt.start_semester, mt.end_semester, mt.weekly_max_hours,
+             d.code as offering_dept_code, d.name as offering_dept_name
+      FROM minor_enrollments me
+      JOIN minor_tracks mt ON mt.id=me.track_id
+      JOIN departments d ON d.id=mt.offering_department_id
+      WHERE me.student_id=?
+      LIMIT 1
+    `, student.student_id);
+
+    let minorProgramme = null;
+    if (minorEnr) {
+      const minorSubjects = all(`
+        SELECT ms.id as subject_id, ms.semester, ms.subject_code, ms.title, ms.subject_type, ms.credits,
+               COALESCE(sp.legal_name, u.display_name) as faculty_name,
+               d.code as faculty_dept_code,
+               mim.a1, mim.a2, mim.a3, mim.s1, mim.s2, mim.s3, mim.practical_score, mim.internal_exam_score,
+               mim.regularity_score, mim.total_internal,
+               (SELECT status FROM minor_submissions msub WHERE msub.minor_subject_id=ms.id ORDER BY msub.id DESC LIMIT 1) as submission_status,
+               msr.exam_status as university_exam_status
+        FROM minor_subjects ms
+        LEFT JOIN users u ON u.id=ms.faculty_id
+        LEFT JOIN staff_profiles sp ON (sp.user_id=ms.faculty_id OR sp.id=ms.faculty_id)
+        LEFT JOIN staff_department_memberships sdm ON sdm.staff_id=sp.id AND sdm.status='ACTIVE'
+        LEFT JOIN departments d ON d.id=sdm.department_id
+        LEFT JOIN minor_internal_marks mim ON mim.minor_subject_id=ms.id AND mim.enrollment_id=?
+        LEFT JOIN minor_semester_results msr ON msr.enrollment_id=? AND msr.semester=ms.semester
+        WHERE ms.track_id=?
+        ORDER BY ms.semester ASC
+      `, minorEnr.enrollment_id, minorEnr.enrollment_id, minorEnr.track_id);
+
+      const subjectsWithAttendance = minorSubjects.map(sub => {
+        const totalConducted = (q("SELECT COALESCE(SUM(hours_count), 0) as n FROM minor_attendance_sessions WHERE minor_subject_id=?", sub.subject_id))?.n || 0;
+        const attended = (q(`
+          SELECT COALESCE(SUM(mas.hours_count), 0) as n
+          FROM minor_attendance_entries mae
+          JOIN minor_attendance_sessions mas ON mas.id=mae.session_id
+          WHERE mae.enrollment_id=? AND mas.minor_subject_id=? AND mae.present=1
+        `, minorEnr.enrollment_id, sub.subject_id))?.n || 0;
+
+        const rate = totalConducted > 0 ? Math.round((attended / totalConducted) * 1000) / 10 : 100;
+        const a1 = Number(sub.a1) || 0;
+        const a2 = Number(sub.a2) || 0;
+        const assignmentScore = (sub.total_internal !== null && sub.total_internal !== undefined)
+          ? Math.round(((a1 + a2) / 2.0) * 10) / 10
+          : null;
+        const seriesArr = [Number(sub.s1) || 0, Number(sub.s2) || 0, Number(sub.s3) || 0].sort((x, y) => y - x);
+        const seriesScore = (sub.total_internal !== null && sub.total_internal !== undefined)
+          ? Math.round((((seriesArr[0] + seriesArr[1]) / 2.0 / 50.0) * 30.0) * 10) / 10
+          : null;
+        return {
+          ...sub,
+          assignment_score: assignmentScore,
+          series_score: seriesScore,
+          totalConductedHours: totalConducted,
+          attendedHours: attended,
+          attendancePct: rate,
+          lockStatus: sub.submission_status === 'final_locked' ? 'Final & Locked' : 'Provisional'
+        };
+      });
+
+      minorProgramme = {
+        enrollmentId: minorEnr.enrollment_id,
+        trackCode: minorEnr.track_code,
+        trackTitle: minorEnr.track_title,
+        offeringDeptCode: minorEnr.offering_dept_code,
+        offeringDeptName: minorEnr.offering_dept_name,
+        startSemester: minorEnr.start_semester,
+        endSemester: minorEnr.end_semester,
+        rangeLabel: `S${minorEnr.start_semester}–S${minorEnr.end_semester}`,
+        currentMinorSemester: minorEnr.current_minor_semester,
+        status: minorEnr.status,
+        stoppedAtSemester: minorEnr.stopped_at_semester,
+        weeklyMaxHours: minorEnr.weekly_max_hours,
+        subjects: subjectsWithAttendance
+      };
+    }
+
     res.json({
+      minor_programme: minorProgramme,
+      minorProgramme,
       kpi: kpiSummary,
       kpis: {
         internal: {
@@ -473,19 +630,33 @@ module.exports = function attachStudentPortal(app, ctx) {
   // --------------------------------------------------------------------------
   app.get('/api/student/records', auth, requireStudent, (req, res) => {
     const student = req.student;
-    const requestedSemesterNo = safeInt(req.query.semesterNo);
+    const requestedSemesterNo = safeInt(req.query.semesterNo || req.query.semester);
 
-    // Look up target semester
+    // Look up target semester (prefer student's actual enrollment so archived semesters across cohorts work too)
     let targetSem = null;
     if (requestedSemesterNo) {
       targetSem = q(`
-        SELECT sem.id, sem.semester_no, sem.name
+        SELECT sem.id, sem.semester_no, sem.name, ay.code as academic_year_code,
+               csr.term_type, COALESCE(csr.status, CASE WHEN se.status='COMPLETED' THEN 'locked_archived' ELSE 'active' END) as csr_status,
+               se.status as enrollment_status, cg.display_name as class_name
+        FROM semester_enrollments se
+        JOIN student_program_enrollments spe ON spe.id=se.program_enrollment_id
+        JOIN semesters sem ON sem.id=se.semester_id
+        JOIN class_groups cg ON cg.id=se.class_group_id
+        JOIN academic_years ay ON ay.id=cg.academic_year_id
+        LEFT JOIN cohort_semester_records csr ON csr.id=cg.cohort_semester_record_id
+        WHERE spe.student_id=? AND sem.semester_no=?
+        ORDER BY se.id DESC LIMIT 1
+      `, student.student_id, requestedSemesterNo) || q(`
+        SELECT sem.id, sem.semester_no, sem.name, NULL as academic_year_code,
+               CASE WHEN sem.semester_no % 2 = 1 THEN 'ODD' ELSE 'EVEN' END as term_type,
+               'upcoming' as csr_status, NULL as enrollment_status, NULL as class_name
         FROM semesters sem
         WHERE sem.scheme_version_id=? AND sem.semester_no=?
       `, student.scheme_version_id, requestedSemesterNo);
     }
     if (!targetSem) {
-      targetSem = { id: student.semester_id, semester_no: student.current_semester, name: student.current_semester_name };
+      targetSem = { id: student.semester_id, semester_no: student.current_semester, name: student.current_semester_name, academic_year_code: student.academic_year, csr_status: student.academic_status === 'graduated' ? 'locked_archived' : 'active' };
     }
 
     const marksData = computeSubjectMarks(student, targetSem.id);
@@ -588,11 +759,14 @@ module.exports = function attachStudentPortal(app, ctx) {
         subjectTitle: s.subjectTitle,
         handlingDeptCode: s.handlingDeptCode,
         credits: s.credits,
+        isLab: s.isLab,
+        theoryBreakdown: s.theoryBreakdown,
+        labBreakdown: s.labBreakdown,
         internalMax: s.internalMax,
         endSemMax: s.endSemMax,
-        assignmentScore: Math.round(assignScore * 10) / 10,
-        seriesScore: Math.round(seriesScore * 10) / 10,
-        otherScore: Math.round(otherScore * 10) / 10,
+        assignmentScore: s.theoryBreakdown ? (s.theoryBreakdown.finalAssignment ?? 0) : Math.round(assignScore * 10) / 10,
+        seriesScore: s.theoryBreakdown ? (s.theoryBreakdown.finalSeries ?? 0) : Math.round(seriesScore * 10) / 10,
+        otherScore: s.isLab ? (s.labBreakdown?.practicalRecordViva ?? 0) : (s.theoryBreakdown ? (s.theoryBreakdown.regularityMark ?? 0) : Math.round(otherScore * 10) / 10),
         finalInternalMark: s.finalInternalMark,
         weightedTotal: s.finalInternalMark,
         progressPercent: s.progressPercent,
@@ -603,14 +777,33 @@ module.exports = function attachStudentPortal(app, ctx) {
       };
     });
 
-    // Available Semesters S1–S8
+    // Available Semesters S1–S8 enriched with academic year, term, and archive lock metadata
     const availableSemesters = all(`
       SELECT sem.id, sem.semester_no, sem.name,
-             (SELECT COUNT(*) FROM semester_enrollments se WHERE se.semester_id=sem.id AND se.program_enrollment_id=?) as is_enrolled
+             COALESCE((
+               SELECT 1 FROM semester_enrollments se2
+               JOIN student_program_enrollments spe2 ON spe2.id=se2.program_enrollment_id
+               WHERE spe2.student_id=? AND se2.semester_id=sem.id LIMIT 1
+             ), 0) as is_enrolled,
+             (
+               SELECT ay2.code FROM semester_enrollments se2
+               JOIN student_program_enrollments spe2 ON spe2.id=se2.program_enrollment_id
+               JOIN academic_years ay2 ON ay2.id=se2.academic_year_id
+               WHERE spe2.student_id=? AND se2.semester_id=sem.id ORDER BY se2.id DESC LIMIT 1
+             ) as academic_year_code,
+             COALESCE((
+               SELECT COALESCE(csr2.status, CASE WHEN se2.status='COMPLETED' THEN 'locked_archived' ELSE 'active' END)
+               FROM semester_enrollments se2
+               JOIN student_program_enrollments spe2 ON spe2.id=se2.program_enrollment_id
+               JOIN class_groups cg2 ON cg2.id=se2.class_group_id
+               LEFT JOIN cohort_semester_records csr2 ON csr2.id=cg2.cohort_semester_record_id
+               WHERE spe2.student_id=? AND se2.semester_id=sem.id ORDER BY se2.id DESC LIMIT 1
+             ), 'upcoming') as csr_status,
+             CASE WHEN sem.semester_no % 2 = 1 THEN 'ODD' ELSE 'EVEN' END as term_type
       FROM semesters sem
       WHERE sem.scheme_version_id=?
       ORDER BY sem.semester_no
-    `, student.program_enrollment_id, student.scheme_version_id);
+    `, student.student_id, student.student_id, student.student_id, student.scheme_version_id);
 
     res.json({
       selectedSemester: targetSem,
@@ -629,17 +822,39 @@ module.exports = function attachStudentPortal(app, ctx) {
   // --------------------------------------------------------------------------
   app.get('/api/student/attendance', auth, requireStudent, (req, res) => {
     const student = req.student;
-    const requestedSemesterNo = safeInt(req.query.semesterNo);
+    const requestedSemesterNo = safeInt(req.query.semesterNo || req.query.semester);
 
     let targetSem = null;
+    let enrolledRow = null;
     if (requestedSemesterNo) {
-      targetSem = q('SELECT id, semester_no, name FROM semesters WHERE scheme_version_id=? AND semester_no=?', student.scheme_version_id, requestedSemesterNo);
+      enrolledRow = q(`
+        SELECT se.id, se.class_group_id, sem.id as semester_id, sem.semester_no, sem.name,
+               ay.code as academic_year_code,
+               COALESCE(csr.status, CASE WHEN se.status='COMPLETED' THEN 'locked_archived' ELSE 'active' END) as csr_status
+        FROM semester_enrollments se
+        JOIN student_program_enrollments spe ON spe.id=se.program_enrollment_id
+        JOIN semesters sem ON sem.id=se.semester_id
+        JOIN class_groups cg ON cg.id=se.class_group_id
+        JOIN academic_years ay ON ay.id=cg.academic_year_id
+        LEFT JOIN cohort_semester_records csr ON csr.id=cg.cohort_semester_record_id
+        WHERE spe.student_id=? AND sem.semester_no=?
+        ORDER BY se.id DESC LIMIT 1
+      `, student.student_id, requestedSemesterNo);
+      if (enrolledRow) {
+        targetSem = { id: enrolledRow.semester_id, semester_no: enrolledRow.semester_no, name: enrolledRow.name, academic_year_code: enrolledRow.academic_year_code, csr_status: enrolledRow.csr_status };
+      } else {
+        targetSem = q('SELECT id, semester_no, name FROM semesters WHERE scheme_version_id=? AND semester_no=?', student.scheme_version_id, requestedSemesterNo);
+      }
     }
     if (!targetSem) {
-      targetSem = { id: student.semester_id, semester_no: student.current_semester, name: student.current_semester_name };
+      targetSem = { id: student.semester_id, semester_no: student.current_semester, name: student.current_semester_name, academic_year_code: student.academic_year, csr_status: student.academic_status === 'graduated' ? 'locked_archived' : 'active' };
     }
 
-    const semEnrollment = q('SELECT id, class_group_id FROM semester_enrollments WHERE program_enrollment_id=? AND semester_id=? LIMIT 1', student.program_enrollment_id, targetSem.id);
+    const semEnrollment = enrolledRow || q(`
+      SELECT se.id, se.class_group_id FROM semester_enrollments se
+      JOIN student_program_enrollments spe ON spe.id=se.program_enrollment_id
+      WHERE spe.student_id=? AND se.semester_id=? ORDER BY se.id DESC LIMIT 1
+    `, student.student_id, targetSem.id);
     const targetClassGroupId = semEnrollment?.class_group_id || student.class_group_id;
 
     const summaryKpis = computeAttendanceKpis(student.student_id, targetClassGroupId, targetSem.id);
@@ -659,8 +874,96 @@ module.exports = function attachStudentPortal(app, ctx) {
       ? reqDate
       : (latestDateRow?.session_date || new Date().toISOString().slice(0, 10));
 
+    const classDaySessions = all(`
+      SELECT ats.id as session_id, ats.session_date, ats.period_no, ats.start_period, ats.end_period,
+             ats.period_slots, ats.duration_minutes, ats.topic_covered,
+             s.code as subject_code, s.title as subject_title,
+             CASE WHEN st.legal_name IS NOT NULL AND fac_dept.code IS NOT NULL AND so.servicing_department_id IS NOT NULL AND fac_dept.code <> 'EN' THEN st.legal_name || ' (' || fac_dept.code || ')' ELSE st.legal_name END as faculty_name,
+             d.code as department_code
+      FROM attendance_sessions ats
+      JOIN record_batches rb ON rb.id=ats.record_batch_id
+      JOIN subject_offerings so ON so.id=rb.subject_offering_id
+      JOIN scheme_subjects ss ON ss.id=so.scheme_subject_id
+      JOIN subjects s ON s.id=ss.subject_id
+      JOIN departments d ON d.id=s.owning_department_id
+      LEFT JOIN faculty_assignments fa ON fa.subject_offering_id=so.id AND fa.ends_on IS NULL AND fa.is_lead=1
+      LEFT JOIN staff_profiles st ON st.id=fa.staff_id
+      LEFT JOIN staff_department_memberships sdm ON sdm.staff_id=st.id AND sdm.status='ACTIVE'
+      LEFT JOIN departments fac_dept ON fac_dept.id=sdm.department_id
+      WHERE ats.class_group_id=? AND ats.session_date=? AND ats.session_status='HELD'
+        AND rb.status NOT IN ('RETURNED_TO_FACULTY', 'RETURNED_BY_HOD')
+      ORDER BY ats.start_period, ats.period_no
+    `, targetClassGroupId, activeDate);
+
+    // Build the exact 6-period daily grid
+    const dayGrid = COLLEGE_PERIODS.map(p => {
+      const session = classDaySessions.find(s => {
+        const sStart = s.start_period || s.period_no;
+        const sEnd = s.end_period || s.period_no;
+        return sStart <= p.period && p.period <= sEnd;
+      });
+
+      if (!session) {
+        return {
+          period: p.period,
+          label: p.label,
+          shortLabel: p.shortLabel,
+          timeRange: p.timeRange,
+          compactTime: p.compactTime,
+          status: 'NOT_CONDUCTED',
+          displaySymbol: '—',
+          subjectCode: null,
+          subjectTitle: null,
+          facultyName: null,
+          topicCovered: null,
+          sessionId: null
+        };
+      }
+
+      // Check student's entry for this session
+      const entry = q(`
+        SELECT ae.status, ae.period_mask, ae.attended_hours
+        FROM attendance_entries ae
+        JOIN semester_enrollments se ON se.id=ae.semester_enrollment_id
+        WHERE ae.session_id=? AND se.program_enrollment_id=?
+      `, session.session_id, student.program_enrollment_id);
+
+      let isAttended = false;
+      if (entry) {
+        if (entry.period_mask) {
+          try {
+            const mask = JSON.parse(entry.period_mask);
+            if (Array.isArray(mask)) {
+              isAttended = mask.includes(p.period);
+            } else if (typeof mask === 'object' && mask !== null) {
+              isAttended = mask[p.period] === 'PRESENT';
+            }
+          } catch (_) {
+            isAttended = ['PRESENT', 'LATE'].includes(entry.status);
+          }
+        } else {
+          isAttended = ['PRESENT', 'LATE'].includes(entry.status);
+        }
+      }
+
+      return {
+        period: p.period,
+        label: p.label,
+        shortLabel: p.shortLabel,
+        timeRange: p.timeRange,
+        compactTime: p.compactTime,
+        status: isAttended ? 'PRESENT' : 'ABSENT',
+        displaySymbol: isAttended ? '✓' : '',
+        subjectCode: session.subject_code,
+        subjectTitle: session.subject_title,
+        facultyName: session.faculty_name,
+        topicCovered: session.topic_covered,
+        sessionId: session.session_id
+      };
+    });
+
     const daySessions = all(`
-      SELECT ats.id as session_id, ats.session_date, ats.period_no, ats.duration_minutes,
+      SELECT ats.id as session_id, ats.session_date, ats.period_no, ats.start_period, ats.end_period, ats.duration_minutes,
              ats.topic_covered, ae.status,
              s.code as subject_code, s.title as subject_title,
              st.legal_name as faculty_name, d.code as department_code
@@ -675,7 +978,7 @@ module.exports = function attachStudentPortal(app, ctx) {
       LEFT JOIN faculty_assignments fa ON fa.subject_offering_id=so.id AND fa.ends_on IS NULL AND fa.is_lead=1
       LEFT JOIN staff_profiles st ON st.id=fa.staff_id
       WHERE se.program_enrollment_id=? AND ats.session_date=? AND ats.session_status='HELD'
-      ORDER BY ats.period_no
+      ORDER BY ats.start_period, ats.period_no
     `, student.program_enrollment_id, activeDate);
 
     const dayActivity = q(`
@@ -689,8 +992,9 @@ module.exports = function attachStudentPortal(app, ctx) {
       LIMIT 1
     `, student.program_enrollment_id, activeDate);
 
-    const dayConductedMin = daySessions.reduce((acc, s) => acc + Number(s.duration_minutes || 60), 0);
-    const dayHours = Math.round((dayConductedMin / 60) * 10) / 10;
+    const dayConductedHours = dayGrid.filter(p => p.status !== 'NOT_CONDUCTED').length;
+    const dayConductedMin = dayConductedHours * 60;
+    const dayHours = dayConductedHours;
 
     // Sub-Tab 2: Month Attendance data (?month=YYYY-MM)
     const reqMonth = String(req.query.month || '').trim();
@@ -702,7 +1006,7 @@ module.exports = function attachStudentPortal(app, ctx) {
     const daysInMonth = new Date(yr, mo, 0).getDate();
 
     const monthSessions = all(`
-      SELECT ats.session_date, ats.period_no, ats.duration_minutes, ae.status,
+      SELECT ats.session_date, ats.period_no, ats.start_period, ats.end_period, ats.duration_minutes, ae.status, ae.attended_hours,
              s.code as subject_code, s.title as subject_title
       FROM attendance_entries ae
       JOIN attendance_sessions ats ON ats.id=ae.session_id
@@ -733,7 +1037,7 @@ module.exports = function attachStudentPortal(app, ctx) {
       let st = 'NO_CLASS';
       if (isWeekend) st = 'WEEKEND';
       else if (sOnDate.length > 0) {
-        st = sOnDate.some(s => s.status === 'ABSENT') ? 'ABSENT' : 'PRESENT';
+        st = sOnDate.some(s => s.status === 'ABSENT' || (s.attended_hours !== null && s.attended_hours === 0)) ? 'ABSENT' : 'PRESENT';
       }
 
       monthBubbles.push({
@@ -760,12 +1064,16 @@ module.exports = function attachStudentPortal(app, ctx) {
           absent: 0
         };
       }
-      monthlySubjectSummary[s.subject_code].conducted += (s.duration_minutes || 60);
-      if (['PRESENT', 'LATE'].includes(s.status)) {
-        monthlySubjectSummary[s.subject_code].present += (s.duration_minutes || 60);
-      } else {
-        monthlySubjectSummary[s.subject_code].absent += (s.duration_minutes || 60);
-      }
+      const sessionHours = (s.start_period && s.end_period) ? (s.end_period - s.start_period + 1) : Math.max(1, Math.round((s.duration_minutes || 60) / 60));
+      const sessionConductedMin = sessionHours * 60;
+      const sessionAttendedHours = (s.attended_hours !== null && s.attended_hours !== undefined)
+        ? Number(s.attended_hours)
+        : (['PRESENT', 'LATE'].includes(s.status) ? sessionHours : 0);
+      const sessionAttendedMin = sessionAttendedHours * 60;
+
+      monthlySubjectSummary[s.subject_code].conducted += sessionConductedMin;
+      monthlySubjectSummary[s.subject_code].present += sessionAttendedMin;
+      monthlySubjectSummary[s.subject_code].absent += (sessionConductedMin - sessionAttendedMin);
     }
 
     // Sub-Tab 3: Sem Attendance data
@@ -782,21 +1090,24 @@ module.exports = function attachStudentPortal(app, ctx) {
 
     const semSubjects = semOfferings.map(o => {
       const entries = all(`
-        SELECT ats.duration_minutes, ae.status
+        SELECT ats.duration_minutes, ats.start_period, ats.end_period, ae.status, ae.attended_hours
         FROM attendance_entries ae
         JOIN attendance_sessions ats ON ats.id=ae.session_id
         JOIN record_batches rb ON rb.id=ats.record_batch_id
         JOIN semester_enrollments se ON se.id=ae.semester_enrollment_id
-        WHERE se.program_enrollment_id=? AND rb.subject_offering_id=? AND ats.session_status='HELD'
-      `, student.program_enrollment_id, o.offering_id);
+        JOIN student_program_enrollments spe ON spe.id=se.program_enrollment_id
+        WHERE spe.student_id=? AND rb.subject_offering_id=? AND ats.session_status='HELD'
+      `, student.student_id, o.offering_id);
 
       let conductedMin = 0;
       let presentMin = 0;
       for (const e of entries) {
-        conductedMin += Number(e.duration_minutes || 60);
-        if (['PRESENT', 'LATE'].includes(e.status)) {
-          presentMin += Number(e.duration_minutes || 60);
-        }
+        const sessionHours = (e.start_period && e.end_period) ? (e.end_period - e.start_period + 1) : Math.max(1, Math.round((e.duration_minutes || 60) / 60));
+        const attendedHours = (e.attended_hours !== null && e.attended_hours !== undefined)
+          ? Number(e.attended_hours)
+          : (['PRESENT', 'LATE'].includes(e.status) ? sessionHours : 0);
+        conductedMin += sessionHours * 60;
+        presentMin += attendedHours * 60;
       }
 
       const conductedHours = Math.round((conductedMin / 60) * 10) / 10;
@@ -833,13 +1144,43 @@ module.exports = function attachStudentPortal(app, ctx) {
       ORDER BY aas.session_date DESC
     `, student.program_enrollment_id);
 
+    const availableSemesters = all(`
+      SELECT sem.id, sem.semester_no, sem.name,
+             COALESCE((
+               SELECT 1 FROM semester_enrollments se2
+               JOIN student_program_enrollments spe2 ON spe2.id=se2.program_enrollment_id
+               WHERE spe2.student_id=? AND se2.semester_id=sem.id LIMIT 1
+             ), 0) as is_enrolled,
+             (
+               SELECT ay2.code FROM semester_enrollments se2
+               JOIN student_program_enrollments spe2 ON spe2.id=se2.program_enrollment_id
+               JOIN academic_years ay2 ON ay2.id=se2.academic_year_id
+               WHERE spe2.student_id=? AND se2.semester_id=sem.id ORDER BY se2.id DESC LIMIT 1
+             ) as academic_year_code,
+             COALESCE((
+               SELECT COALESCE(csr2.status, CASE WHEN se2.status='COMPLETED' THEN 'locked_archived' ELSE 'active' END)
+               FROM semester_enrollments se2
+               JOIN student_program_enrollments spe2 ON spe2.id=se2.program_enrollment_id
+               JOIN class_groups cg2 ON cg2.id=se2.class_group_id
+               LEFT JOIN cohort_semester_records csr2 ON csr2.id=cg2.cohort_semester_record_id
+               WHERE spe2.student_id=? AND se2.semester_id=sem.id ORDER BY se2.id DESC LIMIT 1
+             ), 'upcoming') as csr_status,
+             CASE WHEN sem.semester_no % 2 = 1 THEN 'ODD' ELSE 'EVEN' END as term_type
+      FROM semesters sem
+      WHERE sem.scheme_version_id=?
+      ORDER BY sem.semester_no
+    `, student.student_id, student.student_id, student.student_id, student.scheme_version_id);
+
     res.json({
       summary: summaryKpis,
       selectedSemester: targetSem,
+      availableSemesters,
       day: {
         activeDate,
         dailyHours: Number(dayHours.toFixed(1)),
         dailyCeilingExceeded: dayHours > 6,
+        periods: dayGrid,
+        dayGrid,
         sessions: daySessions,
         activityCredit: dayActivity || null
       },

@@ -99,6 +99,7 @@ module.exports = function attachPrincipalPortal(app, ctx) {
     try {
       const departments = all(`SELECT 
         d.id, d.code, d.name, d.department_type, d.is_general, d.status,
+        CASE WHEN dha.id IS NULL THEN 1 ELSE 0 END as is_vacant,
         dha.id as appointment_id,
         dha.starts_on as hod_appointed_at,
         sp.id as hod_staff_id,
@@ -208,7 +209,7 @@ module.exports = function attachPrincipalPortal(app, ctx) {
   app.get('/api/principal/hods', auth, requireRole('PRINCIPAL'), (req, res) => {
     try {
       const departments = all(`SELECT 
-        d.id, d.code, d.name, d.department_type, d.is_general,
+        d.id, d.code, d.name, d.department_type, d.is_general, d.hod_user_id,
         dha.id as appointment_id,
         dha.starts_on as appointed_at,
         dha.notes,
@@ -218,13 +219,24 @@ module.exports = function attachPrincipalPortal(app, ctx) {
         u.id as user_id,
         u.must_change_password,
         (SELECT value_normalized FROM user_identifiers WHERE user_id=u.id AND kind='USERNAME' LIMIT 1) as username,
-        (SELECT decrypt(value_normalized) FROM user_identifiers WHERE user_id=u.id AND kind='EMAIL' LIMIT 1) as email
+        (SELECT decrypt(value_normalized) FROM user_identifiers WHERE user_id=u.id AND kind='EMAIL' LIMIT 1) as email,
+        home_d.id as home_department_id,
+        home_d.code as home_department_code,
+        home_d.name as home_department_name
         FROM departments d
         LEFT JOIN department_head_appointments dha ON dha.department_id=d.id AND dha.ends_on IS NULL
         LEFT JOIN staff_profiles sp ON sp.id=dha.staff_id
         LEFT JOIN users u ON u.id=sp.user_id
+        LEFT JOIN staff_department_memberships sdm ON sdm.staff_id=sp.id AND sdm.status='ACTIVE'
+        LEFT JOIN departments home_d ON home_d.id=sdm.department_id
         WHERE d.status='ACTIVE'
         ORDER BY d.is_general DESC, d.name ASC`);
+
+      const supportingLinks = all('SELECT dsd.department_id, dsd.supporting_department_id, d.code, d.name FROM department_supporting_departments dsd JOIN departments d ON d.id=dsd.supporting_department_id');
+      for (const d of departments) {
+        d.supporting_departments = supportingLinks.filter(x => x.department_id === d.id).map(x => ({ id: x.supporting_department_id, code: x.code, name: x.name }));
+        d.is_in_charge = Boolean(d.staff_id && d.home_department_id && d.home_department_id !== d.id);
+      }
 
       const totalDepartments = departments.length;
       const activeHods = departments.filter(d => !!d.appointment_id).length;
@@ -287,28 +299,47 @@ module.exports = function attachPrincipalPortal(app, ctx) {
     if (!id) return err(res, 'Valid department ID is required.');
 
     try {
-      const dept = q("SELECT id, code, name, is_general FROM departments WHERE id=? AND institution_id=1", id);
+      const dept = q("SELECT id, code, name, is_general, department_type FROM departments WHERE id=? AND institution_id=1", id);
       if (!dept) return err(res, 'Department not found.', 404);
 
-      // Active faculty of this department
+      // Get linked supporting departments
+      const supportingDepts = all(`SELECT d.id, d.code, d.name FROM department_supporting_departments dsd JOIN departments d ON d.id=dsd.supporting_department_id WHERE dsd.department_id=?`, id);
+      const allowedDeptIds = [id, ...supportingDepts.map(x => x.id)];
+      const placeholders = allowedDeptIds.map(() => '?').join(',');
+
+      // Active faculty belonging to this department OR any linked supporting department
       const faculty = all(`SELECT 
         sp.id,
         sp.legal_name,
         sp.employee_no,
         sp.user_id,
+        sdm.department_id as home_department_id,
+        home_d.code as home_department_code,
+        home_d.name as home_department_name,
         (SELECT 1 FROM class_tutor_assignments cta WHERE cta.staff_id=sp.id AND cta.ends_on IS NULL LIMIT 1) as is_class_tutor,
         (SELECT cg.display_name FROM class_tutor_assignments cta JOIN class_groups cg ON cg.id=cta.class_group_id WHERE cta.staff_id=sp.id AND cta.ends_on IS NULL LIMIT 1) as current_tutor_class,
-        (SELECT 1 FROM department_head_appointments dha WHERE dha.staff_id=sp.id AND dha.department_id=? AND dha.ends_on IS NULL LIMIT 1) as is_current_hod
+        (SELECT 1 FROM department_head_appointments dha WHERE dha.staff_id=sp.id AND dha.department_id=? AND dha.ends_on IS NULL LIMIT 1) as is_current_hod,
+        (SELECT d_active.code FROM departments d_active WHERE d_active.hod_user_id=sp.user_id AND d_active.status='ACTIVE' LIMIT 1) as active_hod_dept_code
         FROM staff_department_memberships sdm
         JOIN staff_profiles sp ON sp.id=sdm.staff_id
-        WHERE sdm.department_id=? AND sdm.status='ACTIVE' AND sp.status='ACTIVE'
-        ORDER BY is_current_hod DESC, sp.legal_name ASC`, id, id).map(f => ({
-          ...f,
-          isClassTutor: !!f.is_class_tutor,
-          isCurrentHod: !!f.is_current_hod
-        }));
+        JOIN departments home_d ON home_d.id=sdm.department_id
+        WHERE sdm.department_id IN (${placeholders}) AND sdm.status='ACTIVE' AND sp.status='ACTIVE'
+        ORDER BY (sdm.department_id=?) DESC, sp.legal_name ASC`, id, ...allowedDeptIds, id).map(f => {
+          const isClassTutor = !!f.is_class_tutor;
+          const isCurrentHod = !!f.is_current_hod;
+          const isActiveHodElsewhere = !!f.active_hod_dept_code && !isCurrentHod;
+          const isInChargeCandidate = f.home_department_id !== id;
+          return {
+            ...f,
+            isClassTutor,
+            isCurrentHod,
+            isActiveHodElsewhere,
+            isInChargeCandidate,
+            canAppoint: !isClassTutor && !isCurrentHod && !isActiveHodElsewhere
+          };
+        });
 
-      res.json({ department: dept, faculty });
+      res.json({ department: dept, supportingDepartments: supportingDepts, faculty });
     } catch (e) {
       console.error('Eligible faculty error:', e);
       return err(res, 'Failed to fetch eligible faculty.', 500);
@@ -322,7 +353,8 @@ module.exports = function attachPrincipalPortal(app, ctx) {
     const username = String(req.body?.username || '').trim().toLowerCase();
     const email = String(req.body?.email || '').trim().toLowerCase();
     const employeeNo = String(req.body?.employeeNo || '').trim().toUpperCase();
-    const initialPassword = String(req.body?.initialPassword || '').trim() || (crypto.randomBytes(9).toString('base64url') + '!P1');
+    const DEFAULT_ACCOUNT_PASSWORD = ctx.DEFAULT_ACCOUNT_PASSWORD || cryptoUtils.DEFAULT_ACCOUNT_PASSWORD || 'password';
+    const initialPassword = DEFAULT_ACCOUNT_PASSWORD;
     const notes = String(req.body?.notes || '').trim();
 
     if (!departmentId || !q("SELECT id FROM departments WHERE id=? AND institution_id=1 AND status='ACTIVE'", departmentId)) {
@@ -334,22 +366,19 @@ module.exports = function attachPrincipalPortal(app, ctx) {
     if (!/^[a-z0-9._-]{3,48}$/.test(username)) {
       return err(res, 'Username must be 3–48 lowercase characters (letters, numbers, dot, underscore, dash).');
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return err(res, 'Enter a valid institutional email address.');
     }
     if (!/^[A-Z0-9-]{3,30}$/.test(employeeNo)) {
       return err(res, 'Employee number must be 3–30 characters.');
-    }
-    if (initialPassword.length < 8) {
-      return err(res, 'Initial password must be at least 8 characters.');
     }
 
     // Check duplicate identifiers
     if (q("SELECT id FROM user_identifiers WHERE institution_id=1 AND kind='USERNAME' AND value_normalized=?", username)) {
       return err(res, 'Username is already taken by another account.');
     }
-    if (q("SELECT id FROM user_identifiers WHERE institution_id=1 AND kind='EMAIL' AND (blind_hash=? OR value_normalized=?)", hashLookup(email), email)) {
-      return err(res, 'Email is already in use by another account.');
+    if (email && q("SELECT id FROM user_identifiers WHERE institution_id=1 AND kind='EMAIL' AND (blind_hash=? OR value_normalized=?)", hashLookup(email), email)) {
+      return err(res, 'Email is already in use by another account.', 409);
     }
     if (q("SELECT id FROM user_identifiers WHERE institution_id=1 AND kind='EMPLOYEE_NO' AND value_normalized=?", employeeNo.toLowerCase())) {
       return err(res, 'Employee number is already registered.');
@@ -364,10 +393,12 @@ module.exports = function attachPrincipalPortal(app, ctx) {
 
         // 2. User identifiers
         run("INSERT INTO user_identifiers(institution_id, user_id, kind, value_normalized) VALUES(1, ?, 'USERNAME', ?)", userId, username);
-        const encEmail = encryptField(email.toLowerCase());
-        const blindEmail = hashLookup(email.toLowerCase());
-        run("INSERT INTO user_identifiers(institution_id, user_id, kind, value_normalized, blind_hash) VALUES(1, ?, 'EMAIL', ?, ?)", userId, encEmail, blindEmail);
-        run("UPDATE users SET email_encrypted=?, email_hash=? WHERE id=?", encEmail, blindEmail, userId);
+        if (email) {
+          const encEmail = encryptField(email);
+          const blindEmail = hashLookup(email);
+          run("INSERT INTO user_identifiers(institution_id, user_id, kind, value_normalized, blind_hash) VALUES(1, ?, 'EMAIL', ?, ?)", userId, encEmail, blindEmail);
+          run("UPDATE users SET email_encrypted=?, email_hash=? WHERE id=?", encEmail, blindEmail, userId);
+        }
         run("INSERT INTO user_identifiers(institution_id, user_id, kind, value_normalized) VALUES(1, ?, 'EMPLOYEE_NO', ?)", userId, employeeNo.toLowerCase());
 
         // 3. Staff profile
@@ -394,7 +425,8 @@ module.exports = function attachPrincipalPortal(app, ctx) {
         run("INSERT INTO user_roles(institution_id, user_id, role_code, department_id, granted_by) VALUES(1, ?, 'DEPARTMENT_HEAD', ?, ?)",
           userId, departmentId, req.user.id);
 
-        // 7. Insert department_head_appointment
+        // 7. Insert department_head_appointment and set hod_user_id
+        run("UPDATE departments SET hod_user_id=? WHERE id=?", userId, departmentId);
         const dha = run("INSERT INTO department_head_appointments(institution_id, department_id, staff_id, starts_on, appointed_by, notes) VALUES(1, ?, ?, date('now'), ?, ?)",
           departmentId, staffId, req.user.id, notes || 'Recruited and appointed by Principal');
         const appointmentId = Number(dha.lastInsertRowid);
@@ -402,7 +434,7 @@ module.exports = function attachPrincipalPortal(app, ctx) {
         const dept = q("SELECT code, name FROM departments WHERE id=?", departmentId);
         audit(req.user.id, 'HOD_APPOINTED', 'department', departmentId, `Recruited and appointed ${name} (${employeeNo}) as Head of ${dept?.name || dept?.code}.`);
 
-        return { appointmentId, staffId, userId, username, initialPassword, oneTime: true };
+        return { appointmentId, staffId, userId, username, initialPassword, temporaryPassword: initialPassword, oneTime: true };
       });
 
       res.status(201).json({
@@ -431,13 +463,24 @@ module.exports = function attachPrincipalPortal(app, ctx) {
     const staff = q("SELECT id, user_id, legal_name, employee_no FROM staff_profiles WHERE id=? AND institution_id=1 AND status='ACTIVE'", staffId);
     if (!staff) return err(res, 'Faculty member was not found or is inactive.', 404);
 
-    // Verify staff belongs to this department
-    const isMember = q("SELECT id FROM staff_department_memberships WHERE staff_id=? AND department_id=? AND status='ACTIVE'", staffId, departmentId);
+    // Verify staff belongs to this department OR one of its supporting departments
+    const isMember = q(`
+      SELECT sdm.id, sdm.department_id, d.code as home_dept_code 
+      FROM staff_department_memberships sdm 
+      JOIN departments d ON d.id=sdm.department_id
+      WHERE sdm.staff_id=? AND sdm.status='ACTIVE'
+        AND (
+          sdm.department_id=? 
+          OR sdm.department_id IN (SELECT supporting_department_id FROM department_supporting_departments WHERE department_id=?)
+        )
+      LIMIT 1
+    `, staffId, departmentId, departmentId);
+
     if (!isMember) {
-      return err(res, 'The selected faculty member does not belong to this department.');
+      return err(res, 'The selected faculty member does not belong to this department or its supporting departments.');
     }
 
-    // STRICT MANDATORY RULE: HOD ≠ Class Tutor
+    // STRICT MANDATORY RULE 1: HOD ≠ Class Tutor
     const activeTutor = q(`SELECT cta.id, cg.display_name 
       FROM class_tutor_assignments cta 
       JOIN class_groups cg ON cg.id=cta.class_group_id 
@@ -445,6 +488,12 @@ module.exports = function attachPrincipalPortal(app, ctx) {
 
     if (activeTutor) {
       return err(res, `Cannot appoint ${staff.legal_name} as HOD: they are currently assigned as an active Class Tutor for "${activeTutor.display_name}". A staff member cannot hold both HOD and Class Tutor roles simultaneously. Relieve their tutor assignment first before assigning as HOD.`, 400);
+    }
+
+    // STRICT MANDATORY RULE 2: Max 1 active HoD charge per user across the institution
+    const activeHodElsewhere = q("SELECT id, code, name FROM departments WHERE hod_user_id=? AND status='ACTIVE' AND id<>?", staff.user_id, departmentId);
+    if (activeHodElsewhere) {
+      return err(res, `Cannot appoint ${staff.legal_name} as HOD: they already hold an active HoD charge for ${activeHodElsewhere.name} (${activeHodElsewhere.code}). A faculty member can hold at most one active HoD charge.`, 400);
     }
 
     // Check if already active HOD of this department
@@ -466,11 +515,14 @@ module.exports = function attachPrincipalPortal(app, ctx) {
           }
         }
 
-        // 2. Grant DEPARTMENT_HEAD role
+        // 2. Set hod_user_id on department
+        run("UPDATE departments SET hod_user_id=? WHERE id=?", staff.user_id, departmentId);
+
+        // 3. Grant DEPARTMENT_HEAD role
         run("INSERT INTO user_roles(institution_id, user_id, role_code, department_id, granted_by) VALUES(1, ?, 'DEPARTMENT_HEAD', ?, ?)",
           staff.user_id, departmentId, req.user.id);
 
-        // 3. Insert new department_head_appointment
+        // 4. Insert new department_head_appointment
         const dha = run("INSERT INTO department_head_appointments(institution_id, department_id, staff_id, starts_on, appointed_by, notes) VALUES(1, ?, ?, date('now'), ?, ?)",
           departmentId, staffId, req.user.id, notes || 'Appointed as HOD by Principal');
         const appointmentId = Number(dha.lastInsertRowid);
@@ -508,25 +560,204 @@ module.exports = function attachPrincipalPortal(app, ctx) {
       return err(res, 'Active HOD not found for password reset.', 404);
     }
 
-    const tempPassword = crypto.randomBytes(9).toString('base64url') + '!P1';
+    const customPass = req.body?.password ? String(req.body.password).trim() : null;
+    if (customPass && (customPass.length < 8 || customPass.length > 200)) {
+      return err(res, 'Password must be between 8 and 200 characters.');
+    }
+    const tempPassword = customPass || (crypto.randomBytes(9).toString('base64url') + '!P1');
+    const mustChange = req.body?.mustChangePassword === undefined ? 1 : (req.body.mustChangePassword ? 1 : 0);
 
     try {
       tx(() => {
-        run("UPDATE users SET password_hash=?, must_change_password=1, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-          passwordHash(tempPassword), hod.user_id);
-        audit(req.user.id, 'HOD_PASSWORD_RESET', 'user', hod.user_id, `Temporary password generated for HOD ${hod.legal_name} (${hod.username}).`);
+        run("UPDATE users SET password_hash=?, must_change_password=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+          passwordHash(tempPassword), mustChange, hod.user_id);
+        run("UPDATE web_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=?", hod.user_id);
+        audit(req.user.id, 'HOD_PASSWORD_RESET', 'user', hod.user_id, `Password reset by Principal for HOD ${hod.legal_name} (${hod.username}).`);
       });
 
       res.json({
         ok: true,
         username: hod.username,
         name: hod.legal_name,
+        password: tempPassword,
         temporaryPassword: tempPassword,
-        oneTime: true
+        oneTime: !customPass,
+        mustChangePassword: !!mustChange
       });
     } catch (e) {
       console.error('Reset HOD password error:', e);
       return err(res, 'Failed to reset HOD password.', 500);
+    }
+  });
+
+  // Edit HOD Profile (Name, Username, Email)
+  app.put('/api/principal/hods/:id', auth, csrf, requireRole('PRINCIPAL'), (req, res) => {
+    const id = safeInt(req.params.id);
+    if (!id) return err(res, 'Valid HOD staff ID or department ID is required.');
+
+    const hod = q(`SELECT 
+      sp.id as staff_id, sp.legal_name, sp.employee_no,
+      u.id as user_id,
+      (SELECT value_normalized FROM user_identifiers WHERE user_id=u.id AND kind='USERNAME' LIMIT 1) as username,
+      d.id as department_id, d.name as department_name
+      FROM department_head_appointments dha
+      JOIN staff_profiles sp ON sp.id=dha.staff_id
+      JOIN users u ON u.id=sp.user_id
+      JOIN departments d ON d.id=dha.department_id
+      WHERE (dha.staff_id=? OR dha.department_id=? OR u.id=?) AND dha.ends_on IS NULL LIMIT 1`, id, id, id);
+
+    if (!hod) {
+      return err(res, 'Active HOD not found for editing.', 404);
+    }
+
+    const legalName = String(req.body?.name || req.body?.legalName || '').trim();
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+
+    if (!legalName || legalName.length < 3) {
+      return err(res, 'Valid full name (minimum 3 characters) is required.');
+    }
+    if (!username || username.length < 3 || username.length > 50) {
+      return err(res, 'Valid username (3-50 characters) is required.');
+    }
+    if (!/^[a-zA-Z0-9_.-]+$/.test(username)) {
+      return err(res, 'Username may only contain letters, numbers, underscores, dots, and hyphens.');
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return err(res, 'Valid email address is required.');
+    }
+
+    // Check username uniqueness
+    const existingUser = q("SELECT user_id FROM user_identifiers WHERE kind='USERNAME' AND value_normalized=? AND user_id<>?", username, hod.user_id);
+    if (existingUser) {
+      return err(res, `Username "${username}" is already in use by another account.`, 409);
+    }
+
+    if (email) {
+      const existingEmail = q("SELECT user_id FROM user_identifiers WHERE kind='EMAIL' AND (blind_hash=? OR value_normalized=?) AND user_id<>?", hashLookup(email), email, hod.user_id);
+      if (existingEmail) {
+        return err(res, `Email "${email}" is already in use by another account.`, 409);
+      }
+    }
+
+    try {
+      tx(() => {
+        // Update staff profile and user display name
+        run("UPDATE staff_profiles SET legal_name=? WHERE id=?", legalName, hod.staff_id);
+        if (email) {
+          const encEmail = encryptField(email);
+          const blindEmail = hashLookup(email);
+          run("UPDATE users SET display_name=?, email_encrypted=?, email_hash=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            legalName, encEmail, blindEmail, hod.user_id);
+
+          const existingEmailId = q("SELECT id FROM user_identifiers WHERE user_id=? AND kind='EMAIL'", hod.user_id);
+          if (existingEmailId) {
+            run("UPDATE user_identifiers SET value_normalized=?, blind_hash=? WHERE id=?", encEmail, blindEmail, existingEmailId.id);
+          } else {
+            run("INSERT INTO user_identifiers(institution_id, user_id, kind, value_normalized, blind_hash) VALUES(1, ?, 'EMAIL', ?, ?)",
+              hod.user_id, encEmail, blindEmail);
+          }
+        } else {
+          run("UPDATE users SET display_name=?, email_encrypted=NULL, email_hash=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            legalName, hod.user_id);
+          run("DELETE FROM user_identifiers WHERE user_id=? AND kind='EMAIL'", hod.user_id);
+        }
+
+        // Update username in user_identifiers
+        run("INSERT OR REPLACE INTO user_identifiers(institution_id, user_id, kind, value_normalized) VALUES(1, ?, 'USERNAME', ?)",
+          hod.user_id, username);
+
+        audit(req.user.id, 'HOD_UPDATED', 'user', hod.user_id, `Updated HOD details: ${legalName} (${username}, ${email || 'none'}) in ${hod.department_name}.`);
+      });
+
+      res.json({
+        ok: true,
+        id: hod.staff_id,
+        name: legalName,
+        legalName,
+        username,
+        email
+      });
+    } catch (e) {
+      console.error('Update HOD error:', e);
+      return err(res, 'Failed to update HOD details.', 500);
+    }
+  });
+
+  // Revoke / Relieve Active HOD
+  app.post(['/api/principal/hods/:id/revoke', '/api/principal/departments/:id/relieve-hod'], auth, csrf, requireRole('PRINCIPAL'), (req, res) => {
+    const id = safeInt(req.params.id);
+    if (!id) return err(res, 'Valid HOD staff ID or department ID is required.');
+
+    const isDeptRoute = req.path.includes('/departments/');
+    const hod = isDeptRoute ? q(`SELECT 
+      dha.id as appointment_id, dha.department_id,
+      sp.id as staff_id, sp.legal_name, sp.employee_no,
+      u.id as user_id,
+      d.name as department_name, d.code as department_code
+      FROM department_head_appointments dha
+      JOIN staff_profiles sp ON sp.id=dha.staff_id
+      JOIN users u ON u.id=sp.user_id
+      JOIN departments d ON d.id=dha.department_id
+      WHERE dha.department_id=? AND dha.ends_on IS NULL LIMIT 1`, id)
+    : q(`SELECT 
+      dha.id as appointment_id, dha.department_id,
+      sp.id as staff_id, sp.legal_name, sp.employee_no,
+      u.id as user_id,
+      d.name as department_name, d.code as department_code
+      FROM department_head_appointments dha
+      JOIN staff_profiles sp ON sp.id=dha.staff_id
+      JOIN users u ON u.id=sp.user_id
+      JOIN departments d ON d.id=dha.department_id
+      WHERE (dha.staff_id=? OR dha.department_id=? OR u.id=?) AND dha.ends_on IS NULL LIMIT 1`, id, id, id);
+
+    if (!hod) {
+      return err(res, 'No active HOD appointment found to revoke for this department/staff member.', 404);
+    }
+
+    const demoteToFaculty = req.body?.demoteToFaculty !== false; // default true: keep as regular faculty
+
+    try {
+      tx(() => {
+        // 1. Close HOD appointment history
+        run("UPDATE department_head_appointments SET ends_on=CASE WHEN starts_on > date('now') THEN starts_on ELSE date('now') END WHERE id=?", hod.appointment_id);
+
+        // 2. Clear hod_user_id on department
+        run("UPDATE departments SET hod_user_id=NULL WHERE id=?", hod.department_id);
+
+        // 3. Revoke DEPARTMENT_HEAD role
+        run("UPDATE user_roles SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND role_code='DEPARTMENT_HEAD' AND department_id=? AND revoked_at IS NULL",
+          hod.user_id, hod.department_id);
+
+        // 4. If demoteToFaculty is false, check if HoD-in-Charge before deactivating
+        const homeDept = q("SELECT department_id FROM staff_department_memberships WHERE staff_id=? AND status='ACTIVE' LIMIT 1", hod.staff_id);
+        const isInCharge = homeDept && homeDept.department_id !== hod.department_id;
+
+        if (!demoteToFaculty && !isInCharge) {
+          run("UPDATE users SET status='INACTIVE', updated_at=CURRENT_TIMESTAMP WHERE id=?", hod.user_id);
+          run("UPDATE staff_profiles SET status='INACTIVE' WHERE id=?", hod.staff_id);
+        }
+
+        // 5. Invalidate all active sessions for the relieved HOD
+        run("UPDATE web_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=?", hod.user_id);
+
+        audit(req.user.id, 'HOD_RELIEVED', 'department', hod.department_id,
+          `Relieved ${hod.legal_name} (${hod.employee_no}) as Head of ${hod.department_name}. Department HOD slot is now vacant.`);
+      });
+
+      res.json({
+        ok: true,
+        appointmentId: hod.appointment_id,
+        staffId: hod.staff_id,
+        departmentId: hod.department_id,
+        name: hod.legal_name,
+        slotVacant: true,
+        vacant: true,
+        demoteToFaculty
+      });
+    } catch (e) {
+      console.error('Revoke HOD error:', e);
+      return err(res, 'Failed to revoke HOD appointment.', 500);
     }
   });
 
