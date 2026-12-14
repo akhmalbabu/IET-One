@@ -1,267 +1,453 @@
+<div align="center">
+
 # IET One — Campus Academic Operations Platform
 
-## 1. What is IET One?
+**Academic setup, attendance, internal marks, approvals, and student records for the Institute of Engineering and Technology, University of Calicut.**
 
-IET One is a unified, browser-based academic management platform built specifically for the **Institute of Engineering and Technology (IET), University of Calicut**.
+[![Node.js](https://img.shields.io/badge/Node.js-22.5%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-4.22.2-000000?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
+[![SQLite](https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![PWA](https://img.shields.io/badge/PWA-Installable-16A34A?style=for-the-badge&logo=pwa&logoColor=white)](https://web.dev/explore/progressive-web-apps)
 
-It completely replaces paper attendance registers, manual spreadsheet formulas, and physical sign-off sheets with a single, real-time digital system.
+[Quick start](#quick-start) • [Architecture](#architecture) • [Portals](#portals-and-routes) • [API](#api-overview) • [Docker](#docker)
 
-With IET One, college administrators configure academic schemes, department heads oversee curriculum and staff, teachers take attendance and calculate internal marks with zero math errors, class tutors track student cohorts, and students view their authenticated attendance and internal marks directly from any phone or computer.
+</div>
 
----
+> **Live URL:** No public deployment URL was included in the supplied ZIP or project notes. The local application URL is [http://localhost:3000](http://localhost:3000/) after setup.
 
-## 2. How the Whole System Works
+> **Security notice:** The ZIP includes a `.env` file and SQLite database/WAL files, although `.gitignore` excludes them. Do not publish or reuse those files as deployment credentials or student data. Treat their contents as exposed: rotate credentials and cryptographic keys, review the database for personal or academic data, and build a clean release without those files. This README intentionally does not reproduce secret values or default passwords.
 
-### Setup and Governance Chain
-```mermaid
-flowchart TD
-    Admin["1. Institution Admin<br/>Configures Schemes, Depts & S1 Batches"] --> Principal["2. Principal<br/>Oversees Institution & Appoints HoDs"]
-    Principal --> HoDBranch["3a. Academic Branch HoDs<br/>CS, EC, ME, IT, EE, etc."]
-    Principal --> HoDGeneral["3b. General Dept (EN) HoD<br/>Foundational Subjects Faculty"]
-    HoDBranch --> Tutor["4. Class Tutor<br/>Admissions, Cohort Packages & Progression"]
-    HoDBranch --> Faculty["4. Teaching Faculty<br/>Daily 6-Hour Timetable & Subject Scores"]
-    HoDGeneral --> Faculty
-    Faculty --> Student["5. Student (100% View-Only)<br/>Real-Time Attendance & Verified Marks"]
-    Tutor --> Student
-```
+## Overview
 
-### Marks and Attendance Approval Chain
+IET One is a browser-based academic operations platform with role-scoped portals for institution administrators, principals, department heads, faculty, class tutors, and students. The included implementation is a Node.js/Express application backed by SQLite. It is not a Java, Firebase, or cloud-database application.
+
+The source includes academic scheme and department setup, admissions and cohort progression, six-period attendance, internal assessment, tutor and HoD review workflows, attendance unlock requests, student record views, print templates, and an installable PWA shell.
+
+## Key capabilities
+
+- **Institution setup:** Configure schemes, departments, programs, semesters, academic years, intakes, class groups, accounts, and print templates.
+- **Institution and department oversight:** Principal appointment/reporting workflows and HoD staff, subject, tutor assignment, approvals, and progression tools.
+- **Teaching and class management:** Faculty attendance and assessment entry; class tutor admissions, class packages, student progression, and activity attendance.
+- **Student portal:** Read-only access to the signed-in student’s profile, approved academic records, attendance, and notifications.
+- **Attendance and timetable:** Six one-hour teaching periods from 09:30 to 12:30 and 13:30 to 16:30, with multi-period lab attendance support and schedule conflict checks in the application logic.
+- **Internal assessment:** Theory and laboratory calculations out of 50, including attendance regularity marks.
+- **Governed records:** Subject submissions, tutor review, HoD approval, audit records, revision-aware data, and attendance unlock requests.
+- **Cross-department teaching:** Service-subject and staff-allotment request workflows; shared General Department (`EN`) subjects are routed to the student cohort’s tutor and HoD.
+- **Optional B.Tech Minor module:** Configurable minor tracks, extra-hours attendance, separate assessment and progression, and reporting surfaces.
+- **Installable PWA shell:** Web app manifest, platform icons, and service-worker caching for the static app shell. The service worker does not cache `/api/` requests, so the portal is not an offline-capable write system.
+- **Security controls:** Server-side role checks, session cookies, CSRF checks on writes, password hashing, selected-field encryption, and audit logging.
+
+## Architecture
+
+This diagram reflects the files in the ZIP. The browser loads static assets from Express and sends same-origin API requests to the Node.js service. The service uses SQLite and Node’s built-in crypto APIs; there is no Firebase or remote database integration in this source snapshot.
+
 ```mermaid
 flowchart LR
-    Teacher["1. Subject Teacher<br/>(Branch or EN Faculty)"] -->|"Submit Subject Record"| Tutor["2. Class Tutor<br/>(Verifies Whole Class Package)"]
-    Tutor -->|"Submit Class Package"| HoD["3. Branch HoD<br/>(Approves & Locks Record)"]
-    HoD -->|"Final & Locked"| System["4. Immutable Archive<br/>(Zero Further Edits Allowed)"]
-    System -->|"Live Reflection"| StudentView["5. Student Portal<br/>(Instant Transparent View)"]
+  User["Student, faculty, tutor, HoD, principal, or admin"]
+  PWA["Browser app / installable PWA<br/>public/"]
+  Express["Express server<br/>Node.js 22.5+<br/>port 3000 by default"]
+  Auth["Session auth, CSRF, and RBAC<br/>HttpOnly iet_sid cookie"]
+  Portals["Portal route modules<br/>admin, principal, HoD, faculty,<br/>student, minor, print, attendance unlock"]
+  Crypto["Node crypto utilities<br/>scrypt, AES-256-GCM,<br/>HMAC-SHA256 blind indexes"]
+  DB["SQLite database<br/>node:sqlite, WAL mode"]
+  Migrations["SQL migrations<br/>001–016, applied at startup"]
+  Docker["Optional Docker container<br/>single app process"]
+  Local["http://localhost:3000"]
+
+  User <-->|HTTPS or local HTTP| PWA
+  PWA -->|same-origin /api requests| Express
+  Express --> Auth
+  Auth --> DB
+  Express --> Portals
+  Portals --> DB
+  Portals --> Crypto
+  Crypto -->|configured through environment keys| DB
+  Migrations --> DB
+  Express -->|serves public/ assets| PWA
+
+  subgraph Containerized["Optional self-hosted deployment"]
+    Docker --> Local
+  end
 ```
 
----
+### Academic record workflow
 
-## 3. Who Uses What?
+```mermaid
+flowchart LR
+  Faculty["Faculty<br/>enter attendance and marks"] -->|submit subject record| Tutor["Class Tutor<br/>review submissions and class package"]
+  Tutor -->|submit package| HoD["Department Head<br/>review and decide"]
+  HoD -->|approved record / revision| Archive["SQLite academic record"]
+  Archive -->|authorized read| Student["Student portal<br/>view-only records"]
+  Tutor -.->|return for changes| Faculty
+  HoD -.->|return or request correction| Tutor
+```
 
-IET One provides 5 distinct, role-scoped portals so that everyone sees only what belongs to their responsibilities:
+### Sign-in and record request sequence
 
-| Portal & Access URL | Tab Count & Key Screens | What They Do Daily |
-| :--- | :--- | :--- |
-| **Institution Admin**<br>`/portal/admin/*` | **9 Sections:**<br>Overview, Principal Recruiter, Scheme Creation, Department Creation, Academic Year, Academic Setup, Accounts Directory, Audit Trail, Security & Governance | Configures master regulations, creates departments, generates S1 admission batches, manages staff accounts and system security. Admin has an absolute read-only boundary over student marks and attendance. |
-| **Principal**<br>`/portal/principal/*` | **5 Sections:**<br>Executive Overview, Department Directory, HoD Recruitment & Appointment, Institution Reports, Security & Governance | Holds institution-wide oversight across all departments, appoints and relieves Department Heads (HoDs), monitors college readiness, and reviews institutional academic reports. |
-| **Academic Branch HoD**<br>`/portal/department-head/*` | **9 Sections:**<br>Overview & KPIs, Staff Recruitment, Subjects & Syllabus, Class Tutor Assignment, Approvals Inbox, Progression Control, My Teaching, Reports, Security | Manages branch faculty, assigns Class Tutors, approves completed semester class packages, unlocks progression permissions, and reviews branch academic records. Cannot serve as Class Tutor. |
-| **General Department (`EN`) HoD**<br>`/portal/department-head/*` | **5 Designated Sections:**<br>Overview & KPIs, Staff Recruitment, My Teaching, Reports, Security Profile | Recruits and manages foundational faculty (Mathematics, Physics, Chemistry, Humanities) whose subjects are shared across all engineering branches. Cannot manage batches or assign tutors. |
-| **Unified Faculty & Class Tutor**<br>`/portal/faculty/*` | **Unified Single-Login Workspace:**<br>• **My Teaching (5 Sub-Tabs):** Overview, Attendance Register, Assignment Marks, Series Exam Marks, Internal Calculation Sheet<br>• **My Class (6 Sub-Tabs, Active Tutors Only):** Overview, Admissions, Package Tracker, Progression, Activity Attendance, Security | **Teaching Faculty:** Takes 6-period daily attendance, logs continuous evaluation and series exam marks, and computes internal marks out of 50.<br>**Class Tutor:** Admits students, reviews subject submissions, bundles class packages for HoD approval, and manages semester advancement. |
-| **Student Portal**<br>`/portal/student/*` | **5 Sections (100% View-Only):**<br>Bento Dashboard, My Records, Attendance (Day, Month Bubble, Semester), Academic Profile, Account Security | Clean pastel dashboard where students check attendance percentages, subject marks breakdown, and academic progression history. Students cannot edit any academic records. |
+```mermaid
+sequenceDiagram
+  actor User as Portal user
+  participant Browser as Browser or installed PWA
+  participant Server as Express API
+  participant Auth as Session and role middleware
+  participant Module as Role portal module
+  participant DB as SQLite database
 
----
+  User->>Browser: Open /login
+  Browser->>Server: GET /login
+  Server-->>Browser: Serve public/index.html and app assets
+  User->>Browser: Submit sign-in form
+  Browser->>Server: POST /api/auth/login
+  Server->>DB: Verify account and password hash
+  DB-->>Server: Account and role records
+  Server-->>Browser: Set HttpOnly iet_sid cookie
+  Browser->>Server: GET /api/me
+  Server-->>Browser: User roles and CSRF token
+  Browser->>Server: GET /api/workspace
+  Server->>Auth: Validate session and active role assignments
+  Auth->>Module: Continue authorized workspace request
+  Module->>DB: Read role-scoped academic data
+  DB-->>Module: Workspace records
+  Module-->>Browser: JSON workspace response
+  User->>Browser: Submit a permitted record change
+  Browser->>Server: POST/PUT with x-csrf-token
+  Server->>Auth: Validate session, CSRF, and role permission
+  Auth->>Module: Continue authorized write
+  Module->>DB: Apply transaction and audit event
+  DB-->>Browser: Return saved state or validation error
+```
 
-## 4. Academic Rules at a Glance
+## Technology stack
 
-### Daily 6-Period Timetable Attendance
-Instruction runs on a standard 6-period daily college schedule with an absolute ceiling of 6 hours per day:
+| Area | Details found in the project |
+| --- | --- |
+| Backend runtime | Node.js `>=22.5.0` (required by `package.json`) |
+| HTTP server | Express `4.22.2` |
+| Database | SQLite through the built-in `node:sqlite` `DatabaseSync` API; WAL mode, foreign keys, busy timeout, and SQL migrations |
+| Frontend | Native HTML, CSS, and browser JavaScript modules; no React/Vue/Angular dependency |
+| TypeScript | `typescript` `6.0.3`, used for the canonical `src/routes.ts` definitions and emitted browser route helper |
+| Cryptography | Node.js `node:crypto`; AES-256-GCM field encryption, HMAC-SHA256 blind indexes, HKDF-derived keys, and salted scrypt password hashes |
+| PWA | `public/manifest.json`, `public/sw.js`, and 180/192/512 px icons |
+| Package manager | npm with a lockfile; run `npm ci` for a lockfile-based install |
+| Java | No Java source, JDK version, Maven/Gradle configuration, or Java framework is present |
 
-| Period Slot | Scheduled Time | Instruction Duration | Teaching Type |
-| :---: | :---: | :---: | :--- |
-| **Period 1** | 09:30 AM – 10:30 AM | 1 Hour (60 min) | Theory or Lab Slot 1 |
-| **Period 2** | 10:30 AM – 11:30 AM | 1 Hour (60 min) | Theory or Lab Slot 2 |
-| **Period 3** | 11:30 AM – 12:30 PM | 1 Hour (60 min) | Theory or Lab Slot 3 |
-| *Lunch Break* | 12:30 PM – 01:30 PM | 1 Hour (60 min) | Campus Lunch Break (No Teaching) |
-| **Period 4** | 01:30 PM – 02:30 PM | 1 Hour (60 min) | Theory or Lab Slot 4 |
-| **Period 5** | 02:30 PM – 03:30 PM | 1 Hour (60 min) | Theory or Lab Slot 5 |
-| **Period 6** | 03:30 PM – 04:30 PM | 1 Hour (60 min) | Theory or Lab Slot 6 |
+## Portals and routes
 
-- **Tick-Mark Attendance Register:** Teachers check the box for present students; unchecking marks the student absent.
-- **Lab Multi-Hour Attendance:** Practical laboratory sessions occupying multiple consecutive periods (e.g., Periods 4 to 6) are logged together in one click without duplicate data entry.
-- **Conflict Prevention:** The system automatically prevents two teachers from booking the same class group or faculty slot at the same hour.
+The UI is served by `public/index.html`; Express returns that shell for `/login` and `/portal/...`. Portal page paths are client-side routes defined in `public/routes.js` and `src/routes.ts`.
 
----
+| Role | Route prefix | Main responsibilities |
+| --- | --- | --- |
+| Institution Admin | `/portal/admin/*` | Institution setup, schemes, departments, academic years, accounts, audit, print templates, and security |
+| Principal | `/portal/principal/*` | Department overview, HoD appointment/relief, institution reports, and security |
+| Department Head (HoD) | `/portal/hod/*` | Department staff and subjects, tutor assignments, approvals, progression, teaching, reports, and security |
+| Faculty | `/portal/faculty/*` | Teaching workspace, attendance, assessment, submissions, and security |
+| Class Tutor | `/portal/tutor/*` | Class workspace, admissions, package review, progression, activity attendance, and security |
+| Student | `/portal/student/*` | Own profile, approved records, attendance, and account security |
 
-### Internal Mark Calculation (Strict 50-Mark System)
-Every subject offering automatically identifies whether it is **Theory** or **Practical/Lab** and applies the exact University formula out of 50:
+The code uses the `hod` slug for Department Head routes. Older descriptions using `/portal/department-head/*` do not match the route map in this ZIP.
 
-| Evaluation Component | Theory Subject Formula (Max 50) | Practical / Lab Subject Formula (Max 50) |
-| :--- | :--- | :--- |
-| **Coursework Evaluation** | **Continuous Assessment (15 Marks):**<br>Average of Assignment 1 and Assignment 2. | **Continuous Practical Work (30 Marks):**<br>Day-to-day lab performance, lab record, and viva voce. |
-| **Formal Examination** | **Series Examination (30 Marks):**<br>Best 2 scores chosen out of Series 1, 2, and 3 tests, averaged to 30 marks. | **Internal Examination (15 Marks):**<br>End-of-semester practical internal test score. |
-| **Attendance Regularity** | **Regularity Score (5 Marks):**<br>• >= 90% Attendance: **5 Marks**<br>• 85% to 89%: **4 Marks**<br>• 80% to 84%: **3 Marks**<br>• 75% to 79%: **2 Marks**<br>• < 75%: **0 Marks** (Attendance Shortage) | **Regularity Score (5 Marks):**<br>• >= 90% Attendance: **5 Marks**<br>• 85% to 89%: **4 Marks**<br>• 80% to 84%: **3 Marks**<br>• 75% to 79%: **2 Marks**<br>• < 75%: **0 Marks** (Attendance Shortage) |
-| **Total Internal Mark** | **Assignments (15) + Series (30) + Regularity (5) = 50 Marks** | **Practical/Record (30) + Exam (15) + Regularity (5) = 50 Marks** |
+## Academic rules represented in the source
 
-Once approved by the Department Head, marks and attendance become **Final & Locked**—permanently immutable to prevent retroactive tampering.
+### Timetable
 
----
+| Period | Time |
+| --- | --- |
+| 1 | 09:30–10:30 |
+| 2 | 10:30–11:30 |
+| 3 | 11:30–12:30 |
+| Lunch | 12:30–13:30 |
+| 4 | 13:30–14:30 |
+| 5 | 14:30–15:30 |
+| 6 | 15:30–16:30 |
 
-### Shared General Department (`EN`) Subjects Rule
-Foundational subjects in Semesters 1 through 5 (such as Engineering Mathematics, Physics, Chemistry, and Professional Ethics) belong to the General Department (`EN`). Faculty from the `EN` department teach across all engineering branches, and their attendance and mark submissions automatically route to each branch's respective Class Tutor and HoD for review, ensuring zero duplication of syllabus records.
+The schedule constants are in `timetable-constants.js`. The application includes multi-period attendance handling for labs and timetable conflict checks.
 
----
+### Internal marks
 
-### Cross-Department Service Subjects & HoD Staff Requests
-When an engineering branch requires a subject taught by faculty from another specialized academic department (e.g., Mechanical Engineering needing a Computer Science faculty member to teach C Programming or Data Structures):
-- **No Direct Assignment Across Branches:** HoDs cannot directly assign faculty from other academic branches to their classes.
-- **Formal HoD-to-HoD Staff Allotment Requests:** The requesting HoD selects the external servicing department in Subjects Setup and sends an allotment request with optional notes.
-- **Workload-Aware Servicing HoD Allocation:** The servicing HoD reviews incoming requests alongside real-time faculty workload (current class counts, weekly lecture/tutorial/practical hours) and allocates an eligible teacher (or declines with a documented reason).
-- **Batch-Centric Governance:** All attendance and mark submissions by the servicing faculty route strictly to the cohort's own Class Tutor and HoD—servicing HoDs never receive approvals for external students.
-- **Mid-Semester Reassignment with Zero Data Loss:** If a faculty member becomes unavailable mid-term, the servicing HoD reassigns the subject with 100% of past attendance sessions and mark records fully preserved.
-- **Class Tutor Scope Boundary:** Servicing faculty teach their allocated subject only and cannot be appointed as Class Tutor for external batches.
+The calculation helpers in `faculty-portal.js` implement these 50-mark totals:
 
----
+| Subject type | Calculation |
+| --- | --- |
+| Theory | Average of Assignment 1 and 2 (15) + average of the best 2 of 3 series scores (30) + attendance regularity (5) |
+| Practical/lab | Practical work/record/viva (30) + internal practical exam (15) + attendance regularity (5) |
 
-### Dynamic Optional B.Tech Minor Programme
-The platform includes a dedicated, parallel module for optional B.Tech Minor tracks offered by academic engineering branches:
-- **Configurable Dynamic Semester Ranges:** Each track defines its own starting semester (e.g., S3, S4) and ending semester (e.g., S5, S7, S8) without hardcoded semester restrictions.
-- **Zero Timetable & Regular Progression Interference:** Minor instruction runs as extra-hours sessions outside the regular 6-period daily timetable (`09:30 AM – 04:30 PM`) with an enforced weekly cap of 3 extra hours. Regular timetable attendance, regular internal marks, and regular B.Tech semester advancement remain completely isolated and unaffected.
-- **Strict Own-Domain Lock:** Students are automatically prevented from enrolling in Minor tracks offered by their own Home Department or linked parent/supporting departments.
-- **Dedicated Minor Internal Marks (/50) & HoD Approval:** Regularity marks (0–5) derive strictly from Minor extra-hours attendance percentage. Evaluated coursework submits directly to the Offering HoD for approval and final locking.
-- **University Exam Gate & Parallel Progression:** The Offering HoD records semester University Exam results. Passing advances the student to the next Minor semester (or completes the track at `end_semester`); failing marks the student `stopped_failed` (discontinued from Minor) with zero negative impact on their regular B.Tech degree progression.
-- **Cross-Portal Visibility:** Home Department HoDs track outgoing Minor students in Reports; Class Tutors see Minor status badges in their class directory; enrolled students track extra-hours attendance and internal mark breakdowns inside a dedicated Bento dashboard card.
+Regularity marks are assigned from attendance: 90% or more = 5; 85–89% = 4; 80–84% = 3; 75–79% = 2; below 75% = 0. The code caps calculated totals at 50. Confirm academic regulations with the institution before relying on these values for official decisions.
 
----
+## Quick start
 
-## 5. Quick Start Guide (Run in 60 Seconds)
+### Requirements
 
-### Step 1: Install Dependencies
-Ensure you have **Node.js (>= 22.5.0)** installed on your machine.
+- Node.js `22.5.0` or newer and npm.
+- No separate SQLite server is needed; the app uses Node’s built-in `node:sqlite` module.
+
+### 1. Install dependencies
+
+From the project root:
+
 ```bash
-npm install
+npm ci
 ```
 
-### Step 2: Set Up Environment File
-Copy the example environment configuration and generate fresh cryptographic encryption keys:
+### 2. Create a fresh local environment
+
+The uploaded archive contains a `.env`; do not use or redistribute its values. Replace it with a fresh local configuration based on the checked-in template. This command overwrites an existing `.env` file:
+
 ```bash
 cp .env.example .env
+```
+
+Generate new encryption/session keys in a private terminal:
+
+```bash
 npm run generate-keys
 ```
-*(Optionally open `.env` to verify `PORT=3000` and your admin credentials).*
 
-### Step 3: Start the Application
-Run the application server in development mode (with automatic file reload) or production mode:
+The script prints key material to standard output. Copy the generated values into your private `.env` or secret manager, and never commit or paste them into a public issue or chat. Set a unique `ADMIN_INITIAL_PASSWORD` before the database is first created. For an isolated local database, set `DB_PATH=./data/iet-one-local.sqlite` in `.env`; this avoids opening the SQLite snapshot included in the ZIP.
+
+### 3. Run the development server
+
 ```bash
-# Development mode (live reload):
 npm run dev
+```
 
-# Or standard production start:
+`dev` runs `node --watch server.js`. The server listens on `0.0.0.0`, uses port `3000` by default, and loads `.env` using Node’s built-in environment-file loader. Open [http://localhost:3000](http://localhost:3000/).
+
+For a normal non-watch start:
+
+```bash
 npm start
 ```
 
-### Step 4: Open in Browser & Sign In
-Open your web browser and navigate to:
+On a new database, startup applies the SQL migrations and bootstraps the initial institution administrator. Supply the username, email, and a unique initial password through environment settings before the first start. Changing those settings later does not replace an account in an existing database.
+
+## Build, checks, and maintenance
+
+| Command | Purpose |
+| --- | --- |
+| `npm run build` | Type-checks/emits the route helper, checks source syntax and required files, then stages a runnable package under `dist/` |
+| `npm run typecheck` | Runs TypeScript validation for `src/routes.ts` |
+| `npm run lint` | Runs the project’s custom source hygiene/syntax checks |
+| `npm test` | Runs the Node.js test runner over `test/*.test.js` |
+| `npm run check` | Runs lint, typecheck, build, and tests in sequence |
+| `npm run generate-keys` | Prints fresh encryption and session keys; store them securely |
+| `npm run backup` | Runs the encrypted database backup utility |
+| `npm run restore` | Runs the encrypted database restore utility |
+| `npm run db:reset` | **Destructive:** deletes the configured SQLite database and WAL/SHM files, recreates a clean database, and prints bootstrap account details to stdout |
+
+The ZIP contains 14 `*.test.js` files. The pasted project notes list two different test totals; this README avoids repeating an unverified test-case count. Tests were not run as part of preparing this README.
+
+## API overview
+
+The application exposes same-origin JSON routes under `/api`. The following are route examples and families from the supplied source; role-specific resources have additional endpoints in the modules listed in the last column.
+
+| Area | Representative routes | Implementation |
+| --- | --- | --- |
+| Health and shell | `GET /api/health`, `GET /`, `GET /login`, `GET /portal/*` | `server.js` |
+| Authentication | `GET /api/auth/login`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/me`, `GET /api/auth/me`, `POST /api/auth/password` | `server.js` |
+| Shared workspace | `GET /api/workspace`, `GET /api/classes/:id/roster`, `GET /api/offerings/:id/components`, `GET /api/offerings/:id/mark-preview` | `server.js` |
+| Notifications | `GET /api/notifications`, `POST /api/notifications/:id/read` | `server.js` |
+| Institution Admin | `/api/admin/*`, including departments, subjects, programs, schemes, batches, accounts, audit, security, and print templates | `admin-portal.js`, `print-portal.js`, `server.js` |
+| Principal | `/api/principal/*`, including overview, departments, HoD history/appointments, and reports | `principal-portal.js` |
+| Department Head | `/api/hod/*`, including staff, subject offerings, approvals, service-subject requests, and progression decisions | `hod-portal.js`, `attendance-unlock-portal.js`, `server.js` |
+| Faculty | `/api/faculty/*`, including teaching, attendance, assignments, series, lab marks, internal calculation, and submissions | `faculty-portal.js` |
+| Class Tutor | `/api/faculty/class/*` and `/api/tutor/*`, including students, submissions, packages, progression, and activity attendance | `faculty-portal.js`, `server.js` |
+| Student | `/api/student/*`, including workspace, overview, records, attendance, profile, and notifications | `student-portal.js` |
+| Minor program | `/api/minor/*` | `minor-portal.js` |
+| Attendance unlock | `/api/attendance-unlock-requests/*` | `attendance-unlock-portal.js` |
+| Print templates | `/api/print-templates/*` and `/api/admin/print-templates/*` | `print-portal.js` |
+
+Most API routes require an authenticated session; mutations also check the CSRF token. The exact route definitions and role guards are in the listed JavaScript modules. Unknown `/api` paths return JSON 404 responses.
+
+## Configuration
+
+The server reads a root `.env` file on supported Node versions and also accepts standard process environment variables. `.env.example` documents these names; do not copy secret values from an archived `.env`.
+
+| Variable | Purpose |
+| --- | --- |
+| `NODE_ENV` | Runtime mode; production enables secure-cookie behavior and requires valid encryption/session secrets |
+| `PORT` | HTTP port; defaults to `3000` |
+| `DB_PATH` | SQLite database file; defaults to `./data/iet-one.sqlite` |
+| `DATA_ENCRYPTION_KEY` | Required in production; 32-byte key encoded as 64 hexadecimal characters |
+| `SESSION_SECRET` | Required in production; random secret of at least 32 characters |
+| `BLIND_INDEX_KEY` | Optional dedicated blind-index key; otherwise derived from the encryption key |
+| `BACKUP_ENCRYPTION_KEY` | Optional separate encrypted-backup key |
+| `BACKUP_DIR` | Optional backup directory |
+| `RESTORE_TARGET_DB` | Optional restore target database path |
+| `COOKIE_SAMESITE` | Session-cookie policy (`lax`, `strict`, or `none`; default is `lax`) |
+| `ADMIN_USERNAME` | Initial administrator username for an empty database |
+| `ADMIN_EMAIL` | Initial administrator email for an empty database |
+| `ADMIN_INITIAL_PASSWORD` | Initial administrator password; set a unique value before first bootstrap |
+| `ADMIN_PASSWORD` | Password alias accepted by bootstrap code; prefer `ADMIN_INITIAL_PASSWORD` for setup |
+| `SEED_DEMO` | Demo seed switch used only when `NODE_ENV=test` |
+
+`DATA_ENCRYPTION_KEY` and `SESSION_SECRET` must be unique, durable secrets in production. Losing the encryption key can make encrypted fields or encrypted backups unrecoverable. Keep keys backed up separately from the database.
+
+## Project structure
+
+This is the source layout in the ZIP, with numbered migration and test files expanded. The sensitive `.env` and SQLite database snapshots are intentionally not listed as files to copy into a public repository.
+
 ```text
-http://localhost:3000
-```
-
-Sign in with the default Institution Admin account:
-- **Username:** `admin`
-- **Password:** `Admin#IETone2026!` *(or the password set in your `.env` file)*
-
----
-
-## 6. Project Folder Map
-
-Here is the exact structure of the IET One codebase with plain explanations:
-
-```text
-├── server.js                      # Main Express server: auth routes, session cookies, rate limiting, and security headers
-├── db.js                          # SQLite database engine (node:sqlite DatabaseSync) and schema migration runner
-├── bootstrap.js                   # Minimal startup bootstrap: creates root Admin and standard system roles
-├── crypto-utils.js                # Cryptographic engine: AES-256-GCM encryption, HMAC blind indexing, and scrypt hashing
-├── batch-sync-utils.js            # Batch synchronization helper for student enrollments and progression state
-├── timetable-constants.js         # Single source of truth for the 6-period daily college schedule (09:30 AM – 04:30 PM)
-├── admin-portal.js                # Backend API routes for Institution Admin (schemes, depts, batches, accounts, audit)
-├── principal-portal.js            # Backend API routes for Principal (overview, HoD appointments, institutional reports)
-├── hod-portal.js                  # Backend API routes for Department Heads (staff, subjects, tutor assignments, approvals)
-├── faculty-portal.js              # Backend API routes for Faculty teaching and Class Tutor class package workflows
-├── student-portal.js              # Backend API routes for Students (strictly view-only marks, attendance, and profile)
-├── seed.js                        # Demo data seeder launcher
-├── package.json                   # Project manifest, package dependencies, and npm scripts
-├── package-lock.json              # Exact dependency version lockfile
-├── tsconfig.json                  # TypeScript base configuration
-├── tsconfig.build.json            # TypeScript build configuration
-├── .env.example                   # Template environment configuration file
-├── .gitignore                     # Git ignore rules for node_modules, keys, and temporary files
-│
-├── data/
-│   └── iet-one.sqlite             # Primary SQLite database file running in high-performance WAL mode
-│
-├── migrations/                    # Database version migrations applied automatically on startup
-│   ├── 001_initial.sql            # Core tables: institutions, users, roles, permissions, and basic relationships
-│   ├── 002_admin_portal.sql       # Academic schemes, departments, audit logging, and admin configuration
-│   ├── 003_principal_portal.sql   # Principal appointment tracking and department governance
-│   ├── 004_hod_portal.sql         # Department head governance, staff department memberships, and subject offerings
-│   ├── 005_faculty_portal.sql     # Class admissions, attendance sessions, mark entries, and package approvals
-│   ├── 006_academic_batches.sql   # Academic year batches, class groups, and student cohort linking
-│   ├── 007_encryption_hardening.sql # AES-256-GCM encrypted PII fields and HMAC blind lookup columns
-│   ├── 008_attendance_period_slots.sql # Table columns for the 6-period daily college timetable and lab slots
-│   └── 009_internal_mark_calculations.sql # Structured theory and laboratory internal mark calculation tables
-│
-├── public/                        # Frontend browser client files (zero external runtime frameworks)
-│   ├── index.html                 # Single-page web application entry shell
-│   ├── styles.css                 # Clean Apple-style glass UI and Pastel Bento CSS design system
-│   ├── app.js                     # Core frontend router, state manager, authentication, and view dispatcher
-│   ├── routes.js                  # Client URL path definitions and clean routing helpers
-│   ├── icons.js                   # Unified inline SVG icon registry (no third-party icon fonts)
-│   ├── admin-portal-ui.js         # Frontend controller and UI screens for Institution Admin
-│   ├── principal-portal-ui.js     # Frontend controller and UI screens for Principal
-│   ├── hod-portal-ui.js           # Frontend controller and UI screens for Department Heads
-│   ├── faculty-portal-ui.js       # Frontend controller and UI screens for Faculty and Class Tutors
-│   ├── student-portal-ui.js       # Frontend controller and Bento dashboard for Students
-│   ├── logo.png                   # Official university emblem
-│   ├── manifest.json              # Web app manifest for mobile and desktop PWA installation
-│   ├── sw.js                      # Service Worker for local caching and offline asset loading
-│   └── icons/                     # Touch and home screen icons for iOS and Android
-│       ├── iet-one-180.png        # 180x180 iOS touch icon
-│       ├── iet-one-192.png        # 192x192 Android home screen icon
-│       └── iet-one-512.png        # 512x512 splash screen icon
-│
-├── scripts/                       # Maintenance and operational command-line scripts
-│   ├── backup-encrypted.js        # Creates an online, WAL-safe, AES-256-GCM encrypted backup of the database
-│   ├── restore-encrypted.js       # Verifies, decrypts, and restores an encrypted database backup
-│   ├── generate-keys.js           # Generates strong 64-character hex keys for data encryption and sessions
-│   ├── reset-clean-db.js          # Factory resets SQLite database to 0 operational records (Admin only)
-│   ├── build.js                   # Checks JavaScript syntax, runs TypeScript check, and stages production build
-│   └── lint.js                    # Checks code hygiene, unresolved markers, and syntax errors
-│
+.
+├── package.json
+├── package-lock.json
+├── .env.example
+├── .gitignore
+├── README.md
+├── server.js
+├── db.js
+├── bootstrap.js
+├── crypto-utils.js
+├── batch-sync-utils.js
+├── timetable-constants.js
+├── seed.js
+├── admin-portal.js
+├── principal-portal.js
+├── hod-portal.js
+├── faculty-portal.js
+├── student-portal.js
+├── minor-portal.js
+├── attendance-unlock-portal.js
+├── print-portal.js
+├── print-registry.js
+├── tsconfig.json
+├── tsconfig.build.json
 ├── src/
-│   └── routes.ts                  # Canonical TypeScript route definitions for frontend and backend validation
-│
-└── test/                          # 108 automated unit and integration tests across 8 suites
-    ├── academic-batches-lifecycle.test.js # Verification of cohort creation, tutor assignment, and progression
-    ├── admin.test.js              # Verification of Admin portal controls, schemes, and audit trails
-    ├── encryption.test.js         # Verification of AES-256-GCM encryption, blind indexing, and backup security
-    ├── faculty.test.js            # Verification of 6-period timetable, 6h ceiling, and internal mark math
-    ├── hod.test.js                # Verification of HoD approvals, staff recruitment, and General Dept rules
-    ├── integration.test.js        # Multi-role authentication, RBAC boundaries, and CSRF protection
-    ├── principal.test.js          # Principal HoD appointment, relief flows, and institutional reports
-    └── student.test.js            # Student portal view-only verification and profile privacy
+│   └── routes.ts
+├── lib/
+│   ├── admin-cohort-routes.js
+│   ├── attendance-lock.js
+│   └── cohort-lifecycle.js
+├── migrations/
+│   ├── 001_initial.sql
+│   ├── 002_admin_portal.sql
+│   ├── 003_principal_portal.sql
+│   ├── 004_hod_portal.sql
+│   ├── 005_faculty_portal.sql
+│   ├── 006_academic_batches.sql
+│   ├── 007_encryption_hardening.sql
+│   ├── 008_attendance_period_slots.sql
+│   ├── 009_internal_mark_calculations.sql
+│   ├── 010_supporting_departments_and_hod_charge.sql
+│   ├── 011_service_subjects_and_staff_requests.sql
+│   ├── 012_minor_programme.sql
+│   ├── 013_attendance_unlock_requests.sql
+│   ├── 014_print_templates.sql
+│   ├── 015_cohort_lifecycle.sql
+│   └── 016_unify_dynamic_minor.sql
+├── public/
+│   ├── index.html
+│   ├── app.js
+│   ├── routes.js
+│   ├── icons.js
+│   ├── styles.css
+│   ├── logo.png
+│   ├── manifest.json
+│   ├── sw.js
+│   ├── admin-portal-ui.js
+│   ├── principal-portal-ui.js
+│   ├── hod-portal-ui.js
+│   ├── faculty-portal-ui.js
+│   ├── student-portal-ui.js
+│   ├── cohort-control-ui.js
+│   ├── print-engine.js
+│   └── icons/
+│       ├── iet-one-180.png
+│       ├── iet-one-192.png
+│       └── iet-one-512.png
+├── scripts/
+│   ├── backup-encrypted.js
+│   ├── restore-encrypted.js
+│   ├── generate-keys.js
+│   ├── reset-clean-db.js
+│   ├── build.js
+│   └── lint.js
+├── test/
+│   ├── academic-batches-lifecycle.test.js
+│   ├── admin.test.js
+│   ├── attendance-monthly-lock.test.js
+│   ├── cohort-lifecycle.test.js
+│   ├── encryption.test.js
+│   ├── faculty.test.js
+│   ├── hod.test.js
+│   ├── integration.test.js
+│   ├── minor-programme.test.js
+│   ├── principal.test.js
+│   ├── print-templates.test.js
+│   ├── service-subjects.test.js
+│   ├── student.test.js
+│   └── supporting-departments.test.js
+├── data/
+│   └── iet-one.sqlite*  # ZIP also contains SQLite WAL/SHM sidecar files; treat all as sensitive
+└── dist/                 # Generated staging package; npm run build recreates it
 ```
 
----
+## Docker
 
-## 7. Security, Tech Stack & Production Hosting Summary
+The ZIP does not include a Dockerfile or `docker-compose.yml`. The following optional multi-stage example builds the staged package and runs it with Node. Add a `Dockerfile` at the project root:
 
-### Technology Stack
-- **Runtime:** Node.js (>= 22.5.0) using built-in modules (`node:sqlite`, `node:crypto`).
-- **Server:** Express 4 with security middleware (CORS, origin verification, in-memory rate limiting).
-- **Database:** SQLite with Write-Ahead Logging (`WAL`), strict foreign keys, and atomic transactions.
-- **Frontend:** Pure HTML5, CSS custom properties, and native ES modules (no heavy frontend compilation).
+```dockerfile
+FROM node:22-bookworm-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
 
-### Built-in Security Architecture
-- **Data Encryption at Rest:** Sensitive student and staff personal identifiers (such as emails) are stored encrypted via authenticated **AES-256-GCM**.
-- **Blind Index Lookups:** Exact queries on encrypted fields use **HMAC-SHA256 blind indexing**, allowing fast lookups without revealing plaintext data to database inspectors.
-- **Password Protection:** User passwords are encrypted using salted **`scrypt`** key derivation (128-bit salt, 64-byte derived key). Plaintext passwords are never saved.
-- **Session Hardening:** Browser sessions use random 256-bit tokens (`iet_sid`). Only the **SHA-256 hash** of the token is saved in the database, preventing session hijacking from database dumps.
-- **Role-Based Access Control:** Every API route enforces strict server-side permission checks. Unauthorized attempts return `403 Forbidden`.
+FROM node:22-bookworm-slim AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV DB_PATH=/app/data/iet-one.sqlite
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY --from=build --chown=node:node /app/dist/ ./
+RUN mkdir -p /app/data && chown node:node /app/data
+USER node
+EXPOSE 3000
+CMD ["node", "server.js"]
+```
 
-### Quality & Automated Tests
-The repository includes a comprehensive native test suite with **133 automated tests** covering all portal workflows, security constraints, and calculation formulas:
+Add a `.dockerignore` next to it. The database, `.env`, and dependency/build folders must not enter the image build context:
+
+```text
+node_modules
+dist
+.git
+.env
+.env.*
+!.env.example
+data/*.sqlite*
+data/*.db*
+data/*.bak*
+backups
+logs
+.DS_Store
+__MACOSX
+```
+
+Create a fresh production `.env` outside version control, set `NODE_ENV=production`, unique admin credentials and valid cryptographic keys, then build and run:
+
 ```bash
-# Run all automated tests:
-npm test
-
-# Run full project verification (lint + typecheck + build + tests):
-npm run check
+docker build -t iet-one:local .
+docker run --rm --name iet-one \
+  --env-file .env \
+  -e DB_PATH=/app/data/iet-one.sqlite \
+  -p 3000:3000 \
+  -v iet-one-data:/app/data \
+  iet-one:local
 ```
 
-### Production Hosting in 4 Steps
-1. **Server Setup:** Deploy to any Linux server (e.g., Ubuntu 22.04 LTS or 24.04 LTS) with Node.js `>= 22.5.0` installed.
-2. **Environment Variables:** Set `NODE_ENV=production`, configure a generated `DATA_ENCRYPTION_KEY`, and set `SEED_DEMO=false`.
-3. **Process Supervision:** Run the application daemon via `pm2` or a systemd service:
-   ```bash
-   pm2 start server.js --name "iet-one"
-   ```
-4. **Reverse Proxy & SSL:** Configure Nginx or Caddy to proxy traffic to `http://127.0.0.1:3000` with automated SSL/TLS certificates (Let's Encrypt).
+The mapping is **host port `3000` → container port `3000`**. The named volume persists SQLite data when the container is replaced. Keep this SQLite deployment to a single application instance with a durable volume and tested backups; do not scale multiple independent containers with separate local database files. There is no Compose file in the archive.
+
+## Security and operations
+
+- The application uses `iet_sid` session cookies, server-side role checks, CSRF tokens for write routes, login attempt limiting, and security response headers.
+- Session tokens are stored hashed in SQLite; the code uses salted scrypt password hashes. Selected fields are encrypted with AES-256-GCM and use HMAC-SHA256 blind indexes for lookups. Do not assume every database column is encrypted.
+- Production mode validates the encryption key and session secret. Provide fresh values and set the initial administrator credentials before creating a new database; do not rely on development fallbacks.
+- The ZIP contains `.env` and SQLite/WAL/SHM files despite ignore rules. Assume those values and any included records may have been disclosed. Rotate keys and passwords, review the database contents securely, and exclude these files from commits, Docker contexts, and public releases.
+- `npm run db:reset` deletes the configured database and its WAL/SHM sidecars before recreating a clean schema. It is destructive and prints bootstrap account details; back up first, keep its output private, and do not run it against a database you need.
+- Back up the SQLite database using the project backup utility and keep the backup encryption key separately. Test restore procedures before relying on backups.
+
+## Deployment notes
+
+No cloud provider configuration, domain, CI workflow, reverse-proxy configuration, Dockerfile, or Compose file is included in the archive. The source describes a self-hosted Node/Express service with a local SQLite file. Put it behind HTTPS in a production environment, provide secrets through a managed secret store, and persist the database directory. Add a verified public URL and deployment-specific instructions when that deployment information is available.
